@@ -39,22 +39,36 @@ import zarr
 from . import config
 from .dataset import METAR_MEAN, METAR_STD, RADAR_SCALE, SAT_MEAN, SAT_STD
 from .metar import IEM_ASOS_URL, IEM_FIELDS, _latlon_to_xyz, _parse_iem_text
-from .sat_satweave import (
-    REFLECTANCE_BANDS,
-    SAT_BANDS,
-    SATWEAVE_BASE,
-    SATWEAVE_EPOCH,
-    _build_satweave_to_cerra_coords,
-    _warp_band,
-)
 
 log = logging.getLogger("regionalflash.live_obs")
 
 OPERA_LIVE_S3_BASE = "https://object-store.os-api.cci1.ecmwf.int/openradar-24h-backup"
 OPERA_ARCHIVE_S3_BASE = "https://s3.waw3-1.cloudferro.com/openradar-archive"
 SATWEAVE_LIVE_BASE = "https://storage.googleapis.com/satweave_1/zarr/2026_to_present"
+SATWEAVE_ARCHIVE_BASE = "https://storage.googleapis.com/satweave_1/zarr/2016_to_2025/mosaic.zarr"
+SATWEAVE_EPOCH = pd.Timestamp("2016-01-01 00:00:00", tz="UTC")
+REFLECTANCE_BANDS = ["mosaic_640_nm", "mosaic_863_nm", "mosaic_1610_nm"]
+IR_BANDS = [
+    "mosaic_3830_nm", "mosaic_6200_nm", "mosaic_7330_nm", "mosaic_8590_nm",
+    "mosaic_9620_nm", "mosaic_11200_nm", "mosaic_12400_nm", "mosaic_13300_nm",
+]
+SAT_BANDS = REFLECTANCE_BANDS + IR_BANDS
 EARTH_RADIUS_KM = 6371.0088
 _ZSTD = numcodecs.Zstd()
+
+
+def _build_satweave_to_cerra_coords(static_zarr: Path) -> np.ndarray:
+    s = zarr.open_group(str(static_zarr), mode="r")
+    lat = np.asarray(s["latitude"], dtype=np.float64)
+    lon = np.asarray(s["longitude"], dtype=np.float64) % 360.0
+    rows = ((90.0 - lat) * 10.0).astype(np.float32)
+    cols = (lon * 10.0).astype(np.float32)
+    return np.stack([rows, cols], axis=0)
+
+
+def _warp_band(grid_2d: np.ndarray, coords: np.ndarray, order: int = 1) -> np.ndarray:
+    padded = np.concatenate([grid_2d, grid_2d[:, :1]], axis=1)
+    return map_coordinates(padded, coords, order=order, mode="nearest")
 
 
 def _make_session(pool_size: int = 16) -> requests.Session:
@@ -381,7 +395,7 @@ def _try_fetch_satweave(
     else:
         t_idx = int((ts_sensor_utc - SATWEAVE_EPOCH).total_seconds() // 1800)
         matched_ts = ts_sensor_utc
-        base_url = SATWEAVE_BASE
+        base_url = SATWEAVE_ARCHIVE_BASE
         chunk_suffix = f"c/{t_idx}/0/0"
         source = "satweave_archive_gcs"
 
