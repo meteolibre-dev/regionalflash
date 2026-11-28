@@ -70,12 +70,14 @@ def _plot_live_inputs(
     out_png: Path,
     t0_utc: pd.Timestamp,
     phys_57: np.ndarray,
+    sat_norm: np.ndarray,
+    sat_mask: np.ndarray,
     radar_phys: np.ndarray,
     metar_norm: np.ndarray,
     metar_mask: np.ndarray,
     lsm: np.ndarray,
 ) -> None:
-    """Save a 4-panel summary of the ingested live initial conditions (ICON + OPERA + METAR)."""
+    """Save a 5-panel summary of the ingested live initial conditions (ICON + SatWeave + OPERA + METAR)."""
     try:
         import matplotlib
         matplotlib.use("Agg")
@@ -87,9 +89,11 @@ def _plot_live_inputs(
     msl = phys_57[config.DYN_CHANNELS.index("msl_anom_hpa")] + 1013.25
     z500 = phys_57[config.DYN_CHANNELS.index("z_500")]
     dbz = radar_phys[0]
+    ir11 = sat_norm[8] * float(SAT_STD[8]) + float(SAT_MEAN[8])
+    ts_obs_str = (t0_utc + pd.Timedelta(hours=2)).strftime("%Y-%m-%d %H:%M UTC")
 
     step = 2
-    fig, axes = plt.subplots(1, 4, figsize=(20, 5.2), constrained_layout=True)
+    fig, axes = plt.subplots(1, 5, figsize=(24, 5.0), constrained_layout=True)
 
     im0 = axes[0].imshow(t2m[::step, ::step], origin="lower", cmap="turbo", vmin=-15, vmax=25)
     axes[0].contour(lsm[::step, ::step], levels=[0.5], colors=["black"], linewidths=0.45, alpha=0.7)
@@ -102,26 +106,31 @@ def _plot_live_inputs(
     axes[1].set_title("ICON MSLP (hPa) & Z500 (dam)")
     fig.colorbar(im1, ax=axes[1], shrink=0.75)
 
-    axes[2].set_facecolor("#11161f")
-    im2 = axes[2].imshow(np.ma.masked_less(dbz[::step, ::step], 5.0), origin="lower", cmap="turbo", vmin=5, vmax=55)
-    axes[2].contour(lsm[::step, ::step], levels=[0.5], colors=["white"], linewidths=0.5, alpha=0.8)
-    axes[2].set_title(f"Live OPERA Radar (dBZ)\n{(t0_utc + pd.Timedelta(hours=2)).strftime('%Y-%m-%d %H:%M UTC')}")
+    im2 = axes[2].imshow(np.where(sat_mask[0, ::step, ::step] > 0.5, ir11[::step, ::step], np.nan), origin="lower", cmap="gray_r", vmin=-65, vmax=20)
+    axes[2].contour(lsm[::step, ::step], levels=[0.5], colors=["cyan"], linewidths=0.45, alpha=0.75)
+    axes[2].set_title(f"Live SatWeave IR 11.2µm (°C)\n{ts_obs_str}")
     fig.colorbar(im2, ax=axes[2], shrink=0.75)
 
-    axes[3].set_facecolor("#1a1f29")
-    axes[3].contour(lsm[::step, ::step], levels=[0.5], colors=["#bbbbbb"], linewidths=0.5, alpha=0.8)
+    axes[3].set_facecolor("#11161f")
+    im3 = axes[3].imshow(np.ma.masked_less(dbz[::step, ::step], 5.0), origin="lower", cmap="turbo", vmin=5, vmax=55)
+    axes[3].contour(lsm[::step, ::step], levels=[0.5], colors=["white"], linewidths=0.5, alpha=0.8)
+    axes[3].set_title(f"Live OPERA Radar (dBZ)\n{ts_obs_str}")
+    fig.colorbar(im3, ax=axes[3], shrink=0.75)
+
+    axes[4].set_facecolor("#1a1f29")
+    axes[4].contour(lsm[::step, ::step], levels=[0.5], colors=["#bbbbbb"], linewidths=0.5, alpha=0.8)
     ys, xs = np.nonzero(metar_mask[0])
     met_t2m_c = metar_norm[0, ys, xs] * float(METAR_STD[0]) + float(METAR_MEAN[0])
-    sc = axes[3].scatter(xs / step, ys / step, c=met_t2m_c, cmap="turbo", vmin=-15, vmax=25, s=4, alpha=0.9)
-    axes[3].set_xlim(0, config.GRID_NX / step)
-    axes[3].set_ylim(0, config.GRID_NY / step)
-    axes[3].set_title(f"Live METAR T2m (°C)\n({len(ys)} airports @ +2h)")
-    fig.colorbar(sc, ax=axes[3], shrink=0.75)
+    sc = axes[4].scatter(xs / step, ys / step, c=met_t2m_c, cmap="turbo", vmin=-15, vmax=25, s=4, alpha=0.9)
+    axes[4].set_xlim(0, config.GRID_NX / step)
+    axes[4].set_ylim(0, config.GRID_NY / step)
+    axes[4].set_title(f"Live METAR T2m (°C)\n({len(ys)} airports @ +2h)")
+    fig.colorbar(sc, ax=axes[4], shrink=0.75)
 
     for ax in axes:
         ax.set_xticks([])
         ax.set_yticks([])
-    fig.suptitle(f"RegionalFlash Live Initial Conditions — ICON {t0_utc.strftime('%Y-%m-%d %H:%M UTC')} + Obs (+2h)", fontsize=13)
+    fig.suptitle(f"RegionalFlash Live Initial Conditions — ICON {t0_utc.strftime('%Y-%m-%d %H:%M UTC')} + SatWeave/OPERA/METAR (+2h)", fontsize=13)
     fig.savefig(out_png, dpi=150)
     plt.close(fig)
     log.info("Saved live input summary -> %s", out_png)
@@ -256,11 +265,11 @@ def main() -> None:
     t0_utc = pd.Timestamp(icon_meta["valid_time_utc"])
     ts_sensor = t0_utc + pd.Timedelta(hours=2)
 
-    # 2. Ingest live t0 + 2h observations (OPERA Radar + METAR + optional Meteosat)
+    # 2. Ingest live t0 + 2h observations (OPERA Radar + METAR + Live SatWeave)
     obs_sess = _make_session()
     radar_phys, radar_norm, radar_mask, radar_meta = fetch_live_opera_radar(ts_sensor, static_zarr, args.cache_dir, session=obs_sess)
     metar_norm, metar_mask, metar_meta = fetch_live_metar(ts_sensor, static_zarr, session=obs_sess)
-    sat_norm, sat_mask_ctx, sat_mask_fov, sat_meta = fetch_live_satellite(ts_sensor, static_zarr, args.cache_dir)
+    sat_norm, sat_mask_ctx, sat_mask_fov, sat_meta = fetch_live_satellite(ts_sensor, static_zarr, args.cache_dir, session=obs_sess)
 
     # 3. Load static & landcover grids
     s_root = zarr.open_group(str(static_zarr), mode="r")
@@ -282,7 +291,7 @@ def main() -> None:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     _plot_live_inputs(
         args.out_dir / f"live_inputs_{run_tag}.png",
-        t0_utc, phys_57, radar_phys, metar_norm, metar_mask, static_raw[1],
+        t0_utc, phys_57, sat_norm, sat_mask_ctx, radar_phys, metar_norm, metar_mask, static_raw[1],
     )
 
     ingest_summary = {

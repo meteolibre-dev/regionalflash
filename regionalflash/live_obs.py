@@ -19,6 +19,7 @@ canonical normalized & masked format matching `regionalflash/dataset.py`:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import io
 import logging
 import os
@@ -26,6 +27,7 @@ from pathlib import Path
 import time
 
 import h5py
+import numcodecs
 import numpy as np
 import pandas as pd
 from pyproj import Transformer
@@ -37,12 +39,22 @@ import zarr
 from . import config
 from .dataset import METAR_MEAN, METAR_STD, RADAR_SCALE, SAT_MEAN, SAT_STD
 from .metar import IEM_ASOS_URL, IEM_FIELDS, _latlon_to_xyz, _parse_iem_text
+from .sat_satweave import (
+    REFLECTANCE_BANDS,
+    SAT_BANDS,
+    SATWEAVE_BASE,
+    SATWEAVE_EPOCH,
+    _build_satweave_to_cerra_coords,
+    _warp_band,
+)
 
 log = logging.getLogger("regionalflash.live_obs")
 
 OPERA_LIVE_S3_BASE = "https://object-store.os-api.cci1.ecmwf.int/openradar-24h-backup"
 OPERA_ARCHIVE_S3_BASE = "https://s3.waw3-1.cloudferro.com/openradar-archive"
+SATWEAVE_LIVE_BASE = "https://storage.googleapis.com/satweave_1/zarr/2026_to_present"
 EARTH_RADIUS_KM = 6371.0088
+_ZSTD = numcodecs.Zstd()
 
 
 def _make_session(pool_size: int = 16) -> requests.Session:
@@ -319,8 +331,116 @@ def fetch_live_metar(
 
 
 # ==============================================================================
-# 3. Live 11-Band Meteosat Satellite (Optional EUMETSAT Data Store + Zero Fallback)
+# 3. Live 11-Band Satellite: Google SatWeave Live GCS (Primary, No Auth!)
+#    + Optional EUMETSAT SEVIRI & Zero-Context Fallbacks
 # ==============================================================================
+
+def _fetch_satweave_live_band(session: requests.Session, base_url: str, band: str, chunk_suffix: str) -> np.ndarray | None:
+    url = f"{base_url}/{band}/{chunk_suffix}"
+    for attempt in range(1, 5):
+        try:
+            r = session.get(url, timeout=45)
+            if r.status_code == 200:
+                buf = _ZSTD.decode(r.content)
+                return np.frombuffer(buf, dtype="<f4").reshape(1801, 3600)
+            if r.status_code == 404:
+                return None
+        except Exception:
+            if attempt < 4:
+                time.sleep(1.5 * attempt)
+    return None
+
+
+def _try_fetch_satweave(
+    ts_sensor_utc: pd.Timestamp,
+    static_zarr: Path,
+    session: requests.Session,
+) -> tuple[np.ndarray, np.ndarray, dict] | None:
+    """Fetch exact 11-band SatWeave frame from `gs://satweave_1/zarr/2026_to_present/` (or 2016_to_2025)."""
+    t0 = time.time()
+    matched_ts: pd.Timestamp | None = None
+    base_url: str | None = None
+    chunk_suffix: str | None = None
+    source = ""
+
+    if ts_sensor_utc.year >= 2026:
+        # Hourly operational stream (`YYYYMMDDTHHMMSS/mosaic.zarr/{band}/c/0/0/0`) with atomic `success` marker
+        for dh in (0, -1, 1, -2):
+            t_try = ts_sensor_utc.floor("h") + pd.Timedelta(hours=dh)
+            stamp = t_try.strftime("%Y%m%dT%H%M%S")
+            try:
+                r = session.head(f"{SATWEAVE_LIVE_BASE}/{stamp}/success", timeout=10)
+                if r.status_code == 200:
+                    matched_ts = t_try
+                    base_url = f"{SATWEAVE_LIVE_BASE}/{stamp}/mosaic.zarr"
+                    chunk_suffix = "c/0/0/0"
+                    source = "satweave_live_gcs"
+                    break
+            except Exception:
+                continue
+    else:
+        t_idx = int((ts_sensor_utc - SATWEAVE_EPOCH).total_seconds() // 1800)
+        matched_ts = ts_sensor_utc
+        base_url = SATWEAVE_BASE
+        chunk_suffix = f"c/{t_idx}/0/0"
+        source = "satweave_archive_gcs"
+
+    if base_url is None or chunk_suffix is None or matched_ts is None:
+        return None
+
+    coords = _build_satweave_to_cerra_coords(static_zarr)
+
+    def _dl(band: str) -> tuple[str, np.ndarray | None]:
+        return band, _fetch_satweave_live_band(session, base_url, band, chunk_suffix)
+
+    with ThreadPoolExecutor(max_workers=len(SAT_BANDS)) as ex:
+        raw_map = dict(ex.map(_dl, SAT_BANDS))
+
+    ir11 = raw_map.get("mosaic_11200_nm")
+    if ir11 is None:
+        return None
+
+    valid_global = np.isfinite(ir11).astype(np.float32)
+    valid_5km = _warp_band(valid_global, coords, order=0) > 0.5
+    sat_mask = valid_5km.astype(np.float32)[None, :, :]
+    sat_phys = np.zeros((len(SAT_BANDS), config.GRID_NY, config.GRID_NX), dtype=np.float32)
+
+    for bi, band in enumerate(SAT_BANDS):
+        raw = raw_map.get(band)
+        if raw is None:
+            continue
+        if band in REFLECTANCE_BANDS:
+            clean = np.where(np.isfinite(raw), np.clip(raw, 0.0, 120.0), 0.0).astype(np.float32)
+            warped = _warp_band(clean, coords, order=1)
+            sat_phys[bi] = np.where(valid_5km, np.clip(warped, 0.0, 120.0), 0.0)
+        else:
+            fin = np.isfinite(raw)
+            fill_v = float(raw[fin].mean()) if fin.any() else 260.0
+            clean = np.where(fin, raw - 273.15, fill_v - 273.15).astype(np.float32)
+            warped = _warp_band(clean, coords, order=1)
+            sat_phys[bi] = np.where(valid_5km, np.clip(warped, -120.0, 80.0), 0.0)
+
+    sat_norm = (sat_phys - SAT_MEAN[:, None, None]) / SAT_STD[:, None, None]
+    sat_norm = np.where(sat_mask > 0.5, np.clip(sat_norm, -5.0, 5.0), 0.0).astype(np.float32)
+
+    ir11_c = sat_phys[8][valid_5km]
+    meta = {
+        "source": source,
+        "requested_utc": ts_sensor_utc.isoformat(),
+        "matched_utc": matched_ts.isoformat(),
+        "valid_frac": round(float(valid_5km.mean()), 4),
+        "ir11_min_c": round(float(ir11_c.min()), 1) if ir11_c.size else None,
+        "ir11_mean_c": round(float(ir11_c.mean()), 1) if ir11_c.size else None,
+        "ir11_max_c": round(float(ir11_c.max()), 1) if ir11_c.size else None,
+        "sec": round(time.time() - t0, 2),
+    }
+    log.info(
+        "Ingested live SatWeave 11-band (%s @ %s) in %.1fs | valid=%.1f%%, IR11=[%.1f..%.1f]°C (mean=%.1f°C)",
+        source, matched_ts.strftime("%Y-%m-%d %H:%M UTC"), meta["sec"],
+        100.0 * meta["valid_frac"], meta["ir11_min_c"] or 0.0, meta["ir11_max_c"] or 0.0, meta["ir11_mean_c"] or 0.0,
+    )
+    return sat_norm, sat_mask, meta
+
 
 def fetch_live_satellite(
     ts_sensor_utc: pd.Timestamp,
@@ -328,13 +448,23 @@ def fetch_live_satellite(
     cache_dir: Path,
     eumetsat_key: str | None = None,
     eumetsat_secret: str | None = None,
+    session: requests.Session | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict]:
-    """Fetch live 11-band Meteosat SEVIRI if EUMETSAT credentials + `eumdac`/`satpy` are present;
-    otherwise return neutral zero context (`sat_mask_ctx = 0`) + analytical `sat_mask_fov` for target steps.
+    """Fetch live 11-band satellite directly from Google SatWeave (`gs://satweave_1/zarr/2026_to_present/`).
+
+    Falls back to EUMETSAT Data Store HRSEVIRI (if credentials + `eumdac`/`satpy` are available),
+    or neutral zeros (`sat_mask_ctx = 0`) + analytical Meteosat FOV mask if both are unavailable.
 
     Returns `(sat_norm (11,H,W), sat_mask_ctx (1,H,W), sat_mask_fov (1,H,W), meta)`.
     """
     t0 = time.time()
+    sess = session or _make_session()
+
+    sw = _try_fetch_satweave(ts_sensor_utc, static_zarr, sess)
+    if sw is not None:
+        sat_norm, sat_mask, meta = sw
+        return sat_norm, sat_mask, sat_mask, meta
+
     fov_mask = meteosat_fov_mask(static_zarr)
     sat_zero = np.zeros((11, config.GRID_NY, config.GRID_NX), dtype=np.float32)
     mask_zero = np.zeros((1, config.GRID_NY, config.GRID_NX), dtype=np.float32)
@@ -342,10 +472,10 @@ def fetch_live_satellite(
     key = eumetsat_key or os.environ.get("EUMETSAT_CONSUMER_KEY")
     secret = eumetsat_secret or os.environ.get("EUMETSAT_CONSUMER_SECRET")
     if not key or not secret:
-        log.info(
-            "No EUMETSAT credentials set (EUMETSAT_CONSUMER_KEY/SECRET); using zero satellite context "
-            "(sat_mask_ctx=0) with analytical Meteosat FOV mask (%.1f%% coverage) for target generation.",
-            100.0 * float(fov_mask.mean()),
+        log.warning(
+            "SatWeave live frame unavailable for %s and no EUMETSAT credentials set; "
+            "falling back to sat_mask_ctx=0 with analytical FOV (%.1f%%).",
+            ts_sensor_utc, 100.0 * float(fov_mask.mean()),
         )
         return sat_zero, mask_zero, fov_mask, {
             "source": "none_zero_ctx",
