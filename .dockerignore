@@ -1,0 +1,16 @@
+.git
+.venv
+__pycache__
+*.pyc
+data/
+runs/
+outputs/
+assets/
+eval_cevenol/
+live_forecast/
+*.log
+*.h5
+*.npz
+*.pt
+*.safetensors
+.DS_Store

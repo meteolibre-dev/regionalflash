@@ -1,0 +1,13 @@
+steps:
+  - name: 'gcr.io/cloud-builders/docker'
+    args:
+      - 'build'
+      - '-f'
+      - 'backend/Dockerfile'
+      - '-t'
+      - 'europe-west4-docker.pkg.dev/meteoforecast/flashedges-repo/regionalflash-backend:latest'
+      - '.'
+images:
+  - 'europe-west4-docker.pkg.dev/meteoforecast/flashedges-repo/regionalflash-backend:latest'
+options:
+  machineType: 'E2_HIGHCPU_8'
