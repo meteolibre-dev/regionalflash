@@ -53,7 +53,7 @@ jobs:
             --gpu 1 \
             --gpu-type nvidia-rtx-pro-6000 \
             --no-gpu-zonal-redundancy \
-            --set-env-vars "MODE=cli,LOG_LEVEL=INFO,SOLVER=heun,ODE_STEPS=11,LEAD_STEPS=8,TILE_BATCH_SIZE=9,COG_LON_MIN=-58.5,COG_LON_MAX=74.5,COG_LAT_MIN=20.0,COG_LAT_MAX=75.5" \
+            --set-env-vars "MODE=cli,LOG_LEVEL=INFO,SOLVER=heun,ODE_STEPS=11,LEAD_STEPS=16,TILE_BATCH_SIZE=9,COG_LON_MIN=-58.5,COG_LON_MAX=74.5,COG_LAT_MIN=20.0,COG_LAT_MAX=75.5" \
             --set-secrets "GCP_CREDENTIALS=GCP-CREDENTIALS-SECRET:latest" \
             --task-timeout 1800 \
             --max-retries 0 \
@@ -70,7 +70,7 @@ jobs:
   execute-cloud-run-job:
     name: Execute Cloud Run GPU Job (Optional)
     needs: deploy-cloud-run-gpu-job
-    if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.execute_after_deploy == true }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.execute_after_deploy == true }}
     runs-on: ubuntu-latest
     permissions:
       contents: 'read'

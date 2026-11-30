@@ -38,7 +38,7 @@ class ModelConfig(BaseModel):
     solver: str = "heun"
     ode_steps: int = 11
     t_power: float = 1.0
-    lead_steps: int = 8  # 8 x 3h = 24h
+    lead_steps: int = 16  # 16 x 3h = 48h
     tile_batch_size: int = 9
     stride: int = 0  # 0 = auto (3/4 of tile_size)
     seed: int = 42
@@ -92,7 +92,7 @@ class Config(BaseModel):
                 solver=os.getenv("SOLVER", "heun"),
                 ode_steps=int(os.getenv("ODE_STEPS", "11")),
                 t_power=float(os.getenv("T_POWER", "1.0")),
-                lead_steps=int(os.getenv("LEAD_STEPS", "8")),
+                lead_steps=int(os.getenv("LEAD_STEPS", "16")),
                 tile_batch_size=int(os.getenv("TILE_BATCH_SIZE", "9")),
                 stride=int(os.getenv("TILE_STRIDE", "0")),
                 seed=int(os.getenv("SEED", "42")),
