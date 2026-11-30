@@ -45,12 +45,12 @@ class ModelConfig(BaseModel):
 
 
 class COGConfig(BaseModel):
-    """Regular EPSG:4326 European output grid for Cloud-Optimized GeoTIFFs."""
-    lon_min: float = -25.0
-    lon_max: float = 48.0
-    lat_min: float = 28.0
-    lat_max: float = 72.0
-    res_deg: float = 0.05  # ~5.5 km at mid-latitudes (880 x 1460 px)
+    """Regular EPSG:4326 full-CERRA output grid for Cloud-Optimized GeoTIFFs."""
+    lon_min: float = -58.5
+    lon_max: float = 74.5
+    lat_min: float = 20.0
+    lat_max: float = 75.5
+    res_deg: float = 0.05  # ~5.5 km at mid-latitudes (1110 x 2660 px)
 
 
 class CacheConfig(BaseModel):
@@ -98,10 +98,10 @@ class Config(BaseModel):
                 seed=int(os.getenv("SEED", "42")),
             ),
             cog=COGConfig(
-                lon_min=float(os.getenv("COG_LON_MIN", "-25.0")),
-                lon_max=float(os.getenv("COG_LON_MAX", "48.0")),
-                lat_min=float(os.getenv("COG_LAT_MIN", "28.0")),
-                lat_max=float(os.getenv("COG_LAT_MAX", "72.0")),
+                lon_min=float(os.getenv("COG_LON_MIN", "-58.5")),
+                lon_max=float(os.getenv("COG_LON_MAX", "74.5")),
+                lat_min=float(os.getenv("COG_LAT_MIN", "20.0")),
+                lat_max=float(os.getenv("COG_LAT_MAX", "75.5")),
                 res_deg=float(os.getenv("COG_RES_DEG", "0.05")),
             ),
             cache=CacheConfig(

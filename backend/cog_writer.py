@@ -44,10 +44,10 @@ class CerraToEpsg4326COGWriter:
     def __init__(
         self,
         static_zarr: Path,
-        lon_min: float = -25.0,
-        lon_max: float = 48.0,
-        lat_min: float = 28.0,
-        lat_max: float = 72.0,
+        lon_min: float = -58.5,
+        lon_max: float = 74.5,
+        lat_min: float = 20.0,
+        lat_max: float = 75.5,
         res_deg: float = 0.05,
     ) -> None:
         self.lon_min = float(lon_min)
