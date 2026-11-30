@@ -1,0 +1,121 @@
+"""Configuration for RegionalFlash GCP production ingest & Cloud Run GPU inference."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Optional
+
+from dotenv import load_dotenv
+from pydantic import BaseModel
+
+_env_path = Path(__file__).parent / ".env"
+if _env_path.exists():
+    load_dotenv(_env_path)
+
+
+class GCPConfig(BaseModel):
+    project_id: Optional[str] = "meteoforecast"
+    source_bucket: str = "eumetsat_mtg_preprocess"
+    source_prefix: str = "regionalflash/inputs"
+    assets_prefix: str = "regionalflash/assets"
+    dest_bucket: str = "inference_result_flashedges_forecast"
+    dest_prefix: str = "forecasts"
+    credentials_path: Optional[str] = None
+
+
+class ModelConfig(BaseModel):
+    model_gcs_path: str = (
+        "gs://eumetsat_mtg_preprocess/regionalflash/assets/"
+        "jit3d_W1024_D12_LC_512_ep16_ema_bf16.safetensors"
+    )
+    model_config_gcs_path: str = (
+        "gs://eumetsat_mtg_preprocess/regionalflash/assets/"
+        "jit3d_W1024_D12_LC_512_ep16_config.json"
+    )
+    model_path: str = "/tmp/regionalflash_cache/model_ema_bf16.safetensors"
+    model_config_path: str = "/tmp/regionalflash_cache/model_config.json"
+    solver: str = "heun"
+    ode_steps: int = 11
+    t_power: float = 1.0
+    lead_steps: int = 8  # 8 x 3h = 24h
+    tile_batch_size: int = 9
+    stride: int = 0  # 0 = auto (3/4 of tile_size)
+    seed: int = 42
+
+
+class COGConfig(BaseModel):
+    """Regular EPSG:4326 European output grid for Cloud-Optimized GeoTIFFs."""
+    lon_min: float = -25.0
+    lon_max: float = 48.0
+    lat_min: float = 28.0
+    lat_max: float = 72.0
+    res_deg: float = 0.05  # ~5.5 km at mid-latitudes (880 x 1460 px)
+
+
+class CacheConfig(BaseModel):
+    cache_dir: str = "/tmp/regionalflash_cache"
+
+
+class Config(BaseModel):
+    gcp: GCPConfig = GCPConfig()
+    model: ModelConfig = ModelConfig()
+    cog: COGConfig = COGConfig()
+    cache: CacheConfig = CacheConfig()
+    log_level: str = "INFO"
+
+    @classmethod
+    def from_env(cls) -> "Config":
+        return cls(
+            gcp=GCPConfig(
+                project_id=os.getenv("GCP_PROJECT_ID", "meteoforecast"),
+                source_bucket=os.getenv("GCP_SOURCE_BUCKET", "eumetsat_mtg_preprocess"),
+                source_prefix=os.getenv("GCP_SOURCE_PREFIX", "regionalflash/inputs"),
+                assets_prefix=os.getenv("GCP_ASSETS_PREFIX", "regionalflash/assets"),
+                dest_bucket=os.getenv("GCP_DEST_BUCKET", "inference_result_flashedges_forecast"),
+                dest_prefix=os.getenv("GCP_DEST_PREFIX", "forecasts"),
+                credentials_path=os.getenv("GCP_CREDENTIALS_PATH"),
+            ),
+            model=ModelConfig(
+                model_gcs_path=os.getenv(
+                    "MODEL_GCS_PATH",
+                    "gs://eumetsat_mtg_preprocess/regionalflash/assets/"
+                    "jit3d_W1024_D12_LC_512_ep16_ema_bf16.safetensors",
+                ),
+                model_config_gcs_path=os.getenv(
+                    "MODEL_CONFIG_GCS_PATH",
+                    "gs://eumetsat_mtg_preprocess/regionalflash/assets/"
+                    "jit3d_W1024_D12_LC_512_ep16_config.json",
+                ),
+                model_path=os.getenv("MODEL_PATH", "/tmp/regionalflash_cache/model_ema_bf16.safetensors"),
+                model_config_path=os.getenv("MODEL_CONFIG_PATH", "/tmp/regionalflash_cache/model_config.json"),
+                solver=os.getenv("SOLVER", "heun"),
+                ode_steps=int(os.getenv("ODE_STEPS", "11")),
+                t_power=float(os.getenv("T_POWER", "1.0")),
+                lead_steps=int(os.getenv("LEAD_STEPS", "8")),
+                tile_batch_size=int(os.getenv("TILE_BATCH_SIZE", "9")),
+                stride=int(os.getenv("TILE_STRIDE", "0")),
+                seed=int(os.getenv("SEED", "42")),
+            ),
+            cog=COGConfig(
+                lon_min=float(os.getenv("COG_LON_MIN", "-25.0")),
+                lon_max=float(os.getenv("COG_LON_MAX", "48.0")),
+                lat_min=float(os.getenv("COG_LAT_MIN", "28.0")),
+                lat_max=float(os.getenv("COG_LAT_MAX", "72.0")),
+                res_deg=float(os.getenv("COG_RES_DEG", "0.05")),
+            ),
+            cache=CacheConfig(
+                cache_dir=os.getenv("CACHE_DIR", "/tmp/regionalflash_cache"),
+            ),
+            log_level=os.getenv("LOG_LEVEL", "INFO"),
+        )
+
+
+_config: Optional[Config] = None
+
+
+def get_config() -> Config:
+    global _config
+    if _config is None:
+        _config = Config.from_env()
+    return _config

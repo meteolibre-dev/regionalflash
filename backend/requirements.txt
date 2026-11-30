@@ -1,0 +1,21 @@
+# RegionalFlash GPU Cloud Run Backend dependencies
+google-cloud-storage>=2.14.0
+google-auth>=2.27.0
+pydantic>=2.5.0
+python-dotenv>=1.0.0
+tenacity>=8.2.0
+safetensors>=0.4.3
+
+# Geospatial & COG export
+h5py>=3.10.0
+zarr>=3.1.0
+numcodecs>=0.13.0
+pyproj>=3.7.0
+scipy>=1.13.0
+pandas>=2.2.0
+rasterio>=1.3.10
+rio-cogeo>=5.0.0
+
+# Optional web health endpoint
+fastapi>=0.109.0
+uvicorn[standard]>=0.27.0
