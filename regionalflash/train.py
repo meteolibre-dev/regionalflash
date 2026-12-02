@@ -37,6 +37,7 @@ def download_from_hf(
 ) -> None:
     patterns = [
         "static_5km.zarr/**",
+        "landcover_5km.zarr/**",
         "radar_5km_plus2h.zarr/**",
         "metar_stations.parquet",
         "metar_obs_plus2h.parquet",
@@ -45,7 +46,7 @@ def download_from_hf(
     ]
     for per in periods:
         patterns.append(f"cerra_5km_{per}.zarr/**")
-        if include_sat:
+        if include_sat and int(per[:4]) >= 2016:
             patterns.append(f"sat_5km_{per}_plus2h.zarr/**")
     log.info("Downloading periods %s from hf://datasets/%s -> %s ...", periods, repo_id, data_dir)
     snapshot_download(
@@ -169,6 +170,8 @@ def main() -> None:
     p.add_argument("--num-heads", type=int, default=12)
     p.add_argument("--patch-xy", type=int, default=8)
     p.add_argument("--kv-ctx-noise", type=float, default=0.0)
+    p.add_argument("--metar-head-type", choices=["convgru", "conv"], default="convgru")
+    p.add_argument("--metar-head-layers", type=int, default=2)
 
     # Training recipe
     p.add_argument("--epochs", type=int, default=30)
@@ -245,12 +248,15 @@ def main() -> None:
         depth=args.depth,
         num_heads=args.num_heads,
         kv_ctx_noise=args.kv_ctx_noise,
+        metar_head_type=args.metar_head_type,
+        metar_head_layers=args.metar_head_layers,
         c_landcover=c_landcover,
     ).to(device)
 
     n_params = sum(p.numel() for p in model.parameters()) / 1e6
-    log.info("RegionalFlashJiT3D: %.2fM params (img=%d, dim=%d, depth=%d, heads=%d, patch=(1,%d,%d), landcover=%d)",
-             n_params, args.img_size, args.embed_dim, args.depth, args.num_heads, args.patch_xy, args.patch_xy, c_landcover)
+    log.info("RegionalFlashJiT3D: %.2fM params (img=%d, dim=%d, depth=%d, heads=%d, patch=(1,%d,%d), landcover=%d, metar_head=%s/%dL)",
+             n_params, args.img_size, args.embed_dim, args.depth, args.num_heads, args.patch_xy, args.patch_xy, c_landcover,
+             args.metar_head_type, args.metar_head_layers)
 
     ema_model = copy.deepcopy(model).eval()
     for p_ema in ema_model.parameters():

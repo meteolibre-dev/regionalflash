@@ -67,19 +67,28 @@ class AdaLNModulation(nn.Module):
         return self.up(self.silu(self.down(c))).view(-1, self.n_params, self.dim)
 
 
-def _precompute_freqs_cis(dim: int, end: int, theta: float = 10000.0) -> torch.Tensor:
+def _precompute_freqs_cos_sin(dim: int, end: int, theta: float = 10000.0) -> tuple[torch.Tensor, torch.Tensor]:
     freqs = 1.0 / (theta ** (torch.arange(0, dim, 2)[: (dim // 2)].float() / dim))
     t = torch.arange(end, device=freqs.device)
-    freqs = torch.outer(t, freqs).float()
-    return torch.polar(torch.ones_like(freqs), freqs)
+    angles = torch.outer(t, freqs).float()
+    return torch.cos(angles), torch.sin(angles)
 
 
-def _apply_rotary_emb(xq: torch.Tensor, xk: torch.Tensor, freqs_cis: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    xq_ = torch.view_as_complex(xq.float().reshape(*xq.shape[:-1], -1, 2))
-    xk_ = torch.view_as_complex(xk.float().reshape(*xk.shape[:-1], -1, 2))
-    freqs_cis = freqs_cis.view(1, 1, *freqs_cis.shape)
-    xq_out = torch.view_as_real(xq_ * freqs_cis).flatten(3)
-    xk_out = torch.view_as_real(xk_ * freqs_cis).flatten(3)
+def _apply_rotary_emb(
+    xq: torch.Tensor,
+    xk: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pure real-valued rotary embedding (identical to complex mul, 100% TorchInductor-fusible)."""
+    xq_f = xq.float().reshape(*xq.shape[:-1], -1, 2)
+    xk_f = xk.float().reshape(*xk.shape[:-1], -1, 2)
+    c = cos.view(1, 1, *cos.shape)
+    s = sin.view(1, 1, *sin.shape)
+    q0, q1 = xq_f[..., 0], xq_f[..., 1]
+    k0, k1 = xk_f[..., 0], xk_f[..., 1]
+    xq_out = torch.stack([q0 * c - q1 * s, q0 * s + q1 * c], dim=-1).flatten(3)
+    xk_out = torch.stack([k0 * c - k1 * s, k0 * s + k1 * c], dim=-1).flatten(3)
     return xq_out.type_as(xq), xk_out.type_as(xk)
 
 
@@ -91,19 +100,28 @@ class RoPE3D(nn.Module):
         self.d_h = (chunk // 2) * 2
         self.d_w = head_dim - (self.d_t + self.d_h)
         assert self.d_w % 2 == 0
-        self.register_buffer("freqs_t", _precompute_freqs_cis(self.d_t, max_t, base), persistent=False)
-        self.register_buffer("freqs_h", _precompute_freqs_cis(self.d_h, max_h, base), persistent=False)
-        self.register_buffer("freqs_w", _precompute_freqs_cis(self.d_w, max_w, base), persistent=False)
+        cos_t, sin_t = _precompute_freqs_cos_sin(self.d_t, max_t, base)
+        cos_h, sin_h = _precompute_freqs_cos_sin(self.d_h, max_h, base)
+        cos_w, sin_w = _precompute_freqs_cos_sin(self.d_w, max_w, base)
+        self.register_buffer("cos_t", cos_t, persistent=False)
+        self.register_buffer("sin_t", sin_t, persistent=False)
+        self.register_buffer("cos_h", cos_h, persistent=False)
+        self.register_buffer("sin_h", sin_h, persistent=False)
+        self.register_buffer("cos_w", cos_w, persistent=False)
+        self.register_buffer("sin_w", sin_w, persistent=False)
 
     def forward(self, xq: torch.Tensor, xk: torch.Tensor, T: int, H: int, W: int) -> tuple[torch.Tensor, torch.Tensor]:
         q_t, q_h, q_w = torch.split(xq, [self.d_t, self.d_h, self.d_w], dim=-1)
         k_t, k_h, k_w = torch.split(xk, [self.d_t, self.d_h, self.d_w], dim=-1)
-        f_t = self.freqs_t[:T].view(T, 1, 1, -1).expand(T, H, W, -1).flatten(0, 2)
-        f_h = self.freqs_h[:H].view(1, H, 1, -1).expand(T, H, W, -1).flatten(0, 2)
-        f_w = self.freqs_w[:W].view(1, 1, W, -1).expand(T, H, W, -1).flatten(0, 2)
-        q_t, k_t = _apply_rotary_emb(q_t, k_t, f_t)
-        q_h, k_h = _apply_rotary_emb(q_h, k_h, f_h)
-        q_w, k_w = _apply_rotary_emb(q_w, k_w, f_w)
+        ct = self.cos_t[:T].view(T, 1, 1, -1).expand(T, H, W, -1).flatten(0, 2)
+        st = self.sin_t[:T].view(T, 1, 1, -1).expand(T, H, W, -1).flatten(0, 2)
+        ch = self.cos_h[:H].view(1, H, 1, -1).expand(T, H, W, -1).flatten(0, 2)
+        sh = self.sin_h[:H].view(1, H, 1, -1).expand(T, H, W, -1).flatten(0, 2)
+        cw = self.cos_w[:W].view(1, 1, W, -1).expand(T, H, W, -1).flatten(0, 2)
+        sw = self.sin_w[:W].view(1, 1, W, -1).expand(T, H, W, -1).flatten(0, 2)
+        q_t, k_t = _apply_rotary_emb(q_t, k_t, ct, st)
+        q_h, k_h = _apply_rotary_emb(q_h, k_h, ch, sh)
+        q_w, k_w = _apply_rotary_emb(q_w, k_w, cw, sw)
         return torch.cat([q_t, q_h, q_w], dim=-1), torch.cat([k_t, k_h, k_w], dim=-1)
 
 
@@ -523,13 +541,134 @@ class LandCoverEmbed(nn.Module):
         return tok, pix
 
 
-class MetarRefinementHead(nn.Module):
-    """Dedicated 2D conv refinement head for sparse METAR airport fields on the target frame.
+class ConvGRUCell(nn.Module):
+    """Single 3-gate convolutional GRU cell (Ballas et al., ICLR 2016; ported from FlashEdges)."""
 
-    Unpatchifies trunk tokens for the target frame (t=1), fuses with context METAR + static
-    terrain features, and applies 2 residual 3x3 conv layers at full 5.5 km resolution so
-    sparse airport observations propagate smoothly across terrain without creating 8x8 blocks.
+    def __init__(self, input_dim: int, hidden_dim: int, kernel_size: int = 3, bias: bool = True):
+        super().__init__()
+        self.hidden_dim = hidden_dim
+        pad = kernel_size // 2
+        self.conv_rz = nn.Conv2d(input_dim + hidden_dim, 2 * hidden_dim, kernel_size, padding=pad, bias=bias)
+        self.conv_c = nn.Conv2d(input_dim + hidden_dim, hidden_dim, kernel_size, padding=pad, bias=bias)
+
+    def forward(self, x: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
+        rz = self.conv_rz(torch.cat([x, h], dim=1))
+        r, z = torch.split(rz, self.hidden_dim, dim=1)
+        r = torch.sigmoid(r)
+        z = torch.sigmoid(z)
+        c = torch.tanh(self.conv_c(torch.cat([x, r * h], dim=1)))
+        return (1.0 - z) * h + z * c
+
+
+class ConvGRUMetarHead(nn.Module):
+    """Spatiotemporal ConvGRU refinement head for the sparse METAR branch (ported from FlashEdges).
+
+    Unpatchifies BOTH frames (t=0 context, t=1 target) from the shared DiT trunk at full 5.5 km
+    resolution, concatenates raw METAR (`ctx_metar` at t=0, `noisy_metar` at t=1) + station mask
+    + static terrain (+ optional WorldCover land-cover features), and unrolls a multi-layer
+    `ConvGRU` over `t = 0 -> 1` conditioned on:
+      - `scalar_mlp(global_cond)`: solar geometry, time-of-day, lat/lon, and flow timestep `t_flow`
+        injected additively on hidden states to drive the diurnal cycle far from airports.
+      - `frame_emb`: learned per-frame embedding (t=0 context vs t=1 target).
     """
+
+    def __init__(
+        self,
+        patch_size: tuple[int, int, int],
+        embed_dim: int,
+        metar_channels: int,
+        static_channels: int,
+        hidden_dim: int = 64,
+        scalar_dim: int = 15,
+        kernel_size: int = 3,
+        num_layers: int = 2,
+        num_frames: int = 2,
+    ):
+        super().__init__()
+        self.patch_size = patch_size
+        self.metar_channels = metar_channels
+        self.hidden_dim = hidden_dim
+        self.num_layers = num_layers
+        self.num_frames = num_frames
+
+        # Unpatchify shared trunk tokens for all T=2 frames at full 5.5 km resolution
+        self.unpatch = FinalLayer(patch_size, hidden_dim, embed_dim)
+
+        # Global scalar conditioning (time + lat/lon + solar + flow t) -> additive hidden bias
+        self.scalar_mlp = (
+            nn.Sequential(
+                nn.Linear(scalar_dim, hidden_dim),
+                nn.SiLU(),
+                nn.Linear(hidden_dim, hidden_dim),
+            )
+            if scalar_dim > 0 else None
+        )
+
+        # Learned frame-index embedding (t=0 context vs t=1 forecast)
+        self.frame_emb = nn.Embedding(num_frames, hidden_dim) if num_frames > 0 else None
+
+        # Per-frame input: trunk_feat (hidden_dim) + raw_metar (6) + ctx_mask (1) + static (6)
+        in_dim = hidden_dim + metar_channels + 1 + static_channels
+        self.cells = nn.ModuleList([
+            ConvGRUCell(
+                input_dim=(in_dim if i == 0 else hidden_dim),
+                hidden_dim=hidden_dim,
+                kernel_size=kernel_size,
+            )
+            for i in range(num_layers)
+        ])
+        self.out_proj = nn.Conv2d(hidden_dim, metar_channels, kernel_size=1)
+
+    def forward(
+        self,
+        all_tokens: torch.Tensor,
+        ctx_metar: torch.Tensor,
+        noisy_metar: torch.Tensor,
+        ctx_metar_mask: torch.Tensor,
+        static: torch.Tensor,
+        global_cond: torch.Tensor | None = None,
+        land_feat: torch.Tensor | None = None,
+        init_states: list[torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        B, _, H, W = static.shape
+        T = 2
+        trunk_seq = self.unpatch(all_tokens, T=T, H=H, W=W)  # (B, hidden_dim, 2, H, W)
+        if land_feat is not None:
+            trunk_seq = trunk_seq + land_feat.unsqueeze(2)
+
+        raw_seq = (ctx_metar, noisy_metar)
+        s_emb = self.scalar_mlp(global_cond) if (self.scalar_mlp is not None and global_cond is not None) else None
+        f_emb = (
+            self.frame_emb(torch.arange(T, device=static.device).clamp(max=self.num_frames - 1))
+            if self.frame_emb is not None else None
+        )
+
+        states: list[torch.Tensor] = []
+        for i in range(self.num_layers):
+            if init_states is not None and i < len(init_states) and init_states[i] is not None:
+                states.append(init_states[i])
+            else:
+                states.append(trunk_seq.new_zeros((B, self.hidden_dim, H, W)))
+
+        for t_i in range(T):
+            x = torch.cat([trunk_seq[:, :, t_i], raw_seq[t_i], ctx_metar_mask, static], dim=1)
+            bias = s_emb
+            if f_emb is not None:
+                ft = f_emb[t_i].unsqueeze(0)
+                bias = ft if bias is None else (bias + ft)
+            for li, cell in enumerate(self.cells):
+                h = states[li]
+                if bias is not None:
+                    h = h + bias.view(B, self.hidden_dim, 1, 1)
+                h = cell(x, h)
+                states[li] = h
+                x = h
+
+        return self.out_proj(states[-1])
+
+
+class MetarRefinementHead(nn.Module):
+    """Legacy 2D conv refinement head for sparse METAR airport fields (v1/v2 checkpoints)."""
 
     def __init__(
         self,
@@ -569,6 +708,13 @@ class MetarRefinementHead(nn.Module):
         return self.conv(x)
 
 
+def infer_metar_head_type(state_dict: dict[str, torch.Tensor]) -> str:
+    """Detect whether a checkpoint uses the ConvGRU ('convgru') or legacy 2D conv ('conv') METAR head."""
+    if any(k.startswith("head_metar.cells.") for k in state_dict):
+        return "convgru"
+    return "conv"
+
+
 # ==============================================================================
 # 4. Full RegionalFlash JiT-3D Model (T = 2: 1 Conditional + 1 Noisy Target)
 # ==============================================================================
@@ -603,6 +749,9 @@ class RegionalFlashJiT3D(nn.Module):
         prefix_attn: bool = False,
         kv_ctx_noise: float = 0.0,
         metar_head_dim: int = 64,
+        metar_head_type: str = "convgru",
+        metar_head_layers: int = 2,
+        metar_head_kernel: int = 3,
         isolate_metar_grad: bool = True,
         c_landcover: int = 0,
     ):
@@ -616,6 +765,7 @@ class RegionalFlashJiT3D(nn.Module):
         self.time_emb_dim = time_emb_dim
         self.kv_ctx_noise = float(kv_ctx_noise)
         self.isolate_metar_grad = bool(isolate_metar_grad)
+        self.metar_head_type = str(metar_head_type)
 
         H, W = img_size
         self.grid_t = 2
@@ -663,13 +813,28 @@ class RegionalFlashJiT3D(nn.Module):
             n_air_vars=len(config.CERRA_PL_VARS),
             n_2d_channels=c_grid_out - len(config.PRESSURE_LEVELS_HPA) * len(config.CERRA_PL_VARS),
         )
-        self.head_metar = MetarRefinementHead(
-            patch_size=patch_size,
-            embed_dim=embed_dim,
-            metar_channels=c_metar_out,
-            static_channels=c_static,
-            hidden_dim=metar_head_dim,
-        )
+        if self.metar_head_type == "convgru":
+            self.head_metar = ConvGRUMetarHead(
+                patch_size=patch_size,
+                embed_dim=embed_dim,
+                metar_channels=c_metar_out,
+                static_channels=c_static,
+                hidden_dim=metar_head_dim,
+                scalar_dim=global_cond_dim,
+                kernel_size=metar_head_kernel,
+                num_layers=metar_head_layers,
+                num_frames=self.grid_t,
+            )
+        elif self.metar_head_type == "conv":
+            self.head_metar = MetarRefinementHead(
+                patch_size=patch_size,
+                embed_dim=embed_dim,
+                metar_channels=c_metar_out,
+                static_channels=c_static,
+                hidden_dim=metar_head_dim,
+            )
+        else:
+            raise ValueError(f"Unsupported metar_head_type '{self.metar_head_type}'. Expected 'convgru' or 'conv'.")
 
         self._init_weights()
 
@@ -681,6 +846,15 @@ class RegionalFlashJiT3D(nn.Module):
                     nn.init.zeros_(m.bias)
             elif isinstance(m, nn.Embedding):
                 nn.init.trunc_normal_(m.weight, std=0.02)
+        # FlashEdges Kaiming-He init for ConvGRU METAR head (well-conditioned GRU gates)
+        if self.metar_head_type == "convgru":
+            for m in self.head_metar.modules():
+                if isinstance(m, (nn.Conv2d, nn.Linear)):
+                    nn.init.kaiming_normal_(m.weight, mode="fan_in", nonlinearity="relu")
+                    if m.bias is not None:
+                        nn.init.zeros_(m.bias)
+            if self.head_metar.frame_emb is not None:
+                nn.init.trunc_normal_(self.head_metar.frame_emb.weight, std=0.02)
         # Zero-init all AdaLN-Zero modulation up-projections
         for blk in self.blocks:
             nn.init.zeros_(blk.adaln.up.weight)
@@ -752,11 +926,23 @@ class RegionalFlashJiT3D(nn.Module):
         shift_f, scale_f = self.adaLN_final(c).unsqueeze(1).unbind(dim=2)
         tokens = self.norm_final(tokens) * (1.0 + scale_f) + shift_f
 
-        # Decode ONLY target frame tokens (frame 1: second half of sequence)
+        # Decode grid from target frame tokens (frame 1: second half of sequence)
         n_tpf = Hp * Wp
         target_tokens = tokens[:, n_tpf:, :]
 
         pred_grid = self.head_grid(target_tokens, H=H, W=W)  # (B, 69, H, W)
-        metar_tokens = target_tokens.detach() if self.isolate_metar_grad else target_tokens
-        pred_metar = self.head_metar(metar_tokens, ctx_metar, noisy_metar, ctx_metar_mask, static, land_feat=land_pix)
+        if self.metar_head_type == "convgru":
+            metar_tokens = tokens.detach() if self.isolate_metar_grad else tokens
+            pred_metar = self.head_metar(
+                metar_tokens,
+                ctx_metar,
+                noisy_metar,
+                ctx_metar_mask,
+                static,
+                global_cond=global_cond,
+                land_feat=land_pix,
+            )
+        else:
+            metar_tokens = target_tokens.detach() if self.isolate_metar_grad else target_tokens
+            pred_metar = self.head_metar(metar_tokens, ctx_metar, noisy_metar, ctx_metar_mask, static, land_feat=land_pix)
         return pred_grid, pred_metar

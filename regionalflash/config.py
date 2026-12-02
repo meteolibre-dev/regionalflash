@@ -22,10 +22,10 @@ PATCH_SIZE = 128          # 128 x 128 px @ 5.5 km = 704 km x 704 km
 BOUNDARY_HALO = 16        # Outer rim (16 px = 88 km) used for boundary/tile conditioning
 TILE_STRIDE = 96          # Overlapping stride for tiled diffusion inference (32 px overlap)
 
-# --- Temporal Splits (4 years train + 1 year val/test, 2018-2022 subset) ---
-DATE_START = "2018-01-01"
+# --- Temporal Splits (8 years train + 1 year val/test, 2014-2022) ---
+DATE_START = "2014-01-01"
 DATE_END = "2022-12-31"
-TRAIN_YEARS = (2018, 2019, 2020, 2021)
+TRAIN_YEARS = (2014, 2015, 2016, 2017, 2018, 2019, 2020, 2021)
 VAL_START = "2022-01-01"
 VAL_END = "2022-06-30"
 TEST_START = "2022-07-01"

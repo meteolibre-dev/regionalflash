@@ -136,11 +136,25 @@ def build_radar_zarr(
     t_shard: int = 64,
     upload: bool = True,
     repo_id: str = config.HF_REPO_ID,
+    reuse_zarr: Path | None = None,
+    reuse_timestamps: Path | None = None,
 ) -> Path:
     ts_df = pd.read_parquet(timestamps_path)
     ts_cerra = pd.to_datetime(ts_df["timestamp_utc"], utc=True)
     ts_sensor = ts_cerra + pd.Timedelta(hours=SENSOR_OFFSET_HOURS)
     n_times = len(ts_sensor)
+
+    # Optional reuse map: ts_cerra -> index in existing local radar Zarr (avoids re-downloading 2018-2022)
+    reuse_X = None
+    reuse_map: dict[pd.Timestamp, int] = {}
+    if reuse_zarr is not None and reuse_timestamps is not None and reuse_zarr.exists() and reuse_timestamps.exists():
+        old_ts_df = pd.read_parquet(reuse_timestamps)
+        old_ts = pd.to_datetime(old_ts_df["timestamp_utc"], utc=True)
+        reuse_X = zarr.open_group(str(reuse_zarr), mode="r")["X"]
+        assert reuse_X.shape[0] == len(old_ts), f"Reuse Zarr T={reuse_X.shape[0]} != {len(old_ts)}"
+        reuse_map = {t: i for i, t in enumerate(old_ts)}
+        n_reusable = sum(1 for t in ts_cerra if t in reuse_map)
+        log.info("Reusing %d/%d existing radar frames from %s", n_reusable, n_times, reuse_zarr)
 
     session = _make_session(pool_size=max(workers + 4, 24))
 
@@ -193,17 +207,27 @@ def build_radar_zarr(
         for k, shard_id in enumerate(pending, 1):
             s0 = shard_id * t_shard
             s1 = min(s0 + t_shard, n_times)
+            shard_cerra = [ts_cerra.iloc[i] for i in range(s0, s1)]
             shard_ts = [ts_sensor.iloc[i] for i in range(s0, s1)]
 
-            def _process_one(t_s: pd.Timestamp) -> tuple[np.ndarray, bool]:
-                raw = _fetch_opera_bytes(session, t_s)
-                return _decode_and_reproject(raw, coords), (raw is None)
+            # Fast contiguous copy if entire shard exists in reuse_X
+            old_ids = [reuse_map.get(tc, -1) for tc in shard_cerra]
+            if reuse_X is not None and all(oi >= 0 for oi in old_ids) and old_ids == list(range(old_ids[0], old_ids[0] + len(old_ids))):
+                frames = np.asarray(reuse_X[old_ids[0] : old_ids[-1] + 1], dtype=np.float16)
+                n_miss = 0
+            else:
+                def _process_one(pair: tuple[pd.Timestamp, int]) -> tuple[np.ndarray, bool]:
+                    t_s, oi = pair
+                    if reuse_X is not None and oi >= 0:
+                        return np.asarray(reuse_X[oi], dtype=np.float16), False
+                    raw = _fetch_opera_bytes(session, t_s)
+                    return _decode_and_reproject(raw, coords), (raw is None)
 
-            results = list(ex.map(_process_one, shard_ts))
-            frames = np.stack([r[0] for r in results], axis=0)
-            n_miss = sum(1 for r in results if r[1])
+                results = list(ex.map(_process_one, zip(shard_ts, old_ids)))
+                frames = np.stack([r[0] for r in results], axis=0)
+                n_miss = sum(1 for r in results if r[1])
+
             missing_total += n_miss
-
             X[s0:s1] = frames
             done_shards.add(shard_id)
             root.attrs["completed_shards"] = sorted(done_shards)
@@ -226,7 +250,7 @@ def build_radar_zarr(
             repo_id=repo_id,
             repo_type="dataset",
             allow_patterns=[f"{out_zarr.name}/**"],
-            commit_message="Upload EUMETNET OPERA 5.5 km radar (+2h offset, 2018-2022) sharded Zarr v3",
+            commit_message="Upload EUMETNET OPERA 5.5 km radar (+2h offset, 2014-2022) sharded Zarr v3",
         )
         log.info("OPERA radar uploaded: https://huggingface.co/datasets/%s", repo_id)
 
@@ -236,11 +260,23 @@ def build_radar_zarr(
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     p = argparse.ArgumentParser(description="Build & upload EUMETNET OPERA 5.5 km radar (+2h) Zarr v3")
+    p.add_argument("--timestamps", type=Path, default=config.PROCESSED_DIR / "timestamps.parquet")
+    p.add_argument("--out", type=Path, default=config.PROCESSED_DIR / "radar_5km_plus2h.zarr")
+    p.add_argument("--reuse-zarr", type=Path, default=None, help="Existing radar Zarr to reuse overlapping frames from")
+    p.add_argument("--reuse-timestamps", type=Path, default=None, help="Timestamps parquet matching --reuse-zarr")
     p.add_argument("--workers", type=int, default=16)
     p.add_argument("--no-upload", action="store_true")
     p.add_argument("--repo-id", default=config.HF_REPO_ID)
     args = p.parse_args()
-    build_radar_zarr(workers=args.workers, upload=not args.no_upload, repo_id=args.repo_id)
+    build_radar_zarr(
+        timestamps_path=args.timestamps,
+        out_zarr=args.out,
+        workers=args.workers,
+        upload=not args.no_upload,
+        repo_id=args.repo_id,
+        reuse_zarr=args.reuse_zarr,
+        reuse_timestamps=args.reuse_timestamps,
+    )
 
 
 if __name__ == "__main__":

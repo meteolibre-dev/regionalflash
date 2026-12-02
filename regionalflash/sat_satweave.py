@@ -286,13 +286,22 @@ def run_all_sat(
 
             if upload_and_clean:
                 log.info("Uploading %s -> hf://datasets/%s ...", out_zarr.name, repo_id)
-                api.upload_folder(
-                    folder_path=str(processed_dir),
-                    repo_id=repo_id,
-                    repo_type="dataset",
-                    allow_patterns=[f"{out_zarr.name}/**"],
-                    commit_message=f"Upload SatWeave 5.5 km satellite (+2h, {period}) sharded Zarr v3",
-                )
+                for attempt in range(1, 6):
+                    try:
+                        api.upload_folder(
+                            folder_path=str(processed_dir),
+                            repo_id=repo_id,
+                            repo_type="dataset",
+                            allow_patterns=[f"{out_zarr.name}/**"],
+                            commit_message=f"Upload SatWeave 5.5 km satellite (+2h, {period}) sharded Zarr v3",
+                        )
+                        break
+                    except Exception as e:
+                        if attempt == 5:
+                            raise
+                        wait_s = 15 * attempt
+                        log.warning("SatWeave HF upload retry %d/5 for %s (%s), sleeping %ds...", attempt, period, e, wait_s)
+                        time.sleep(wait_s)
                 uploaded.add(period)
                 state_path.write_text(json.dumps(sorted(uploaded), indent=2))
                 log.info("Uploaded & cleaning local %s", out_zarr.name)
@@ -302,12 +311,19 @@ def run_all_sat(
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     p = argparse.ArgumentParser(description="Build & upload Google SatWeave 5.5 km (+2h) Zarr v3")
-    p.add_argument("--years", type=int, nargs="+", default=[2018, 2019, 2020, 2021, 2022])
+    p.add_argument("--years", type=int, nargs="+", default=[2016, 2017, 2018, 2019, 2020, 2021, 2022])
+    p.add_argument("--timestamps", type=Path, default=config.PROCESSED_DIR / "timestamps.parquet")
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--no-upload", action="store_true")
     p.add_argument("--repo-id", default=config.HF_REPO_ID)
     args = p.parse_args()
-    run_all_sat(years=args.years, workers=args.workers, upload_and_clean=not args.no_upload, repo_id=args.repo_id)
+    run_all_sat(
+        years=args.years,
+        timestamps_path=args.timestamps,
+        workers=args.workers,
+        upload_and_clean=not args.no_upload,
+        repo_id=args.repo_id,
+    )
 
 
 if __name__ == "__main__":

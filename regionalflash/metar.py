@@ -10,6 +10,7 @@ Fast & rate-limit-safe strategy (zero 429s, ~10-20 min for all 5 years):
   4. Write `metar_stations.parquet` + `metar_obs_plus2h.parquet` and upload to Hugging Face.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 import logging
 from pathlib import Path
@@ -29,7 +30,15 @@ log = logging.getLogger("regionalflash.metar")
 IEM_ASOS_URL = "https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py"
 IEM_FIELDS = ["tmpc", "dwpc", "mslp", "p01m", "drct", "sknt"]
 SENSOR_OFFSET_HOURS = 2
+SNAP_BEFORE_MIN = 35
+SNAP_AFTER_MIN = 10
 EARTH_RADIUS_KM = 6371.0088
+_EPOCH_UTC = pd.Timestamp("1970-01-01", tz="UTC")
+
+
+def _to_unix_seconds(series: pd.Series) -> np.ndarray:
+    """Convert a UTC datetime64 Series of any resolution (s/ms/us/ns) to exact int64 Unix seconds."""
+    return ((series - _EPOCH_UTC).dt.total_seconds().round()).to_numpy(dtype=np.int64)
 
 
 def _latlon_to_xyz(lat_deg: np.ndarray, lon_deg: np.ndarray) -> np.ndarray:
@@ -212,7 +221,7 @@ def _snap_to_sensor_times(
     if df.empty:
         return pd.DataFrame()
 
-    obs_s = (df["valid_utc"].astype("int64") // 10**9).to_numpy()
+    obs_s = _to_unix_seconds(df["valid_utc"])
     pos = np.searchsorted(sensor_unix_s, obs_s)
     pos_right = np.clip(pos, 0, len(sensor_unix_s) - 1)
     pos_left = np.clip(pos - 1, 0, len(sensor_unix_s) - 1)
@@ -224,7 +233,7 @@ def _snap_to_sensor_times(
     best_pos = np.where(use_right, pos_right, pos_left)
     delta_s = np.where(use_right, d_right, d_left)
 
-    keep = (delta_s >= -35 * 60) & (delta_s <= 10 * 60)
+    keep = (delta_s >= -SNAP_BEFORE_MIN * 60) & (delta_s <= SNAP_AFTER_MIN * 60)
     if not np.any(keep):
         return pd.DataFrame()
 
@@ -241,13 +250,15 @@ def build_metar_dataset(
     raw_dir: Path = config.RAW_DIR / "metar_yearly",
     processed_dir: Path = config.PROCESSED_DIR,
     batch_size: int = 40,
+    workers: int = 1,
+    overwrite: bool = False,
     upload: bool = True,
     repo_id: str = config.HF_REPO_ID,
 ) -> tuple[Path, Path]:
     ts_df = pd.read_parquet(timestamps_path)
     ts_cerra = pd.to_datetime(ts_df["timestamp_utc"], utc=True)
     ts_sensor = ts_cerra + pd.Timedelta(hours=SENSOR_OFFSET_HOURS)
-    sensor_unix_s = (ts_sensor.astype("int64") // 10**9).to_numpy()
+    sensor_unix_s = _to_unix_seconds(ts_sensor)
     time_indices = ts_df["time_idx"].to_numpy(dtype=np.int32)
 
     log.info("Building CERRA 5.5 km cKDTree for exact METAR station projection...")
@@ -266,15 +277,15 @@ def build_metar_dataset(
     yearly_parquets: list[Path] = []
     for yr in years:
         out_y = raw_dir / f"metar_{yr}.parquet"
-        if out_y.exists() and out_y.stat().st_size > 1024:
+        if not overwrite and out_y.exists() and out_y.stat().st_size > 1024:
             log.info("Reusing cached %s", out_y.name)
             yearly_parquets.append(out_y)
             continue
 
-        year_dfs = []
         n_batches = (len(station_ids) + batch_size - 1) // batch_size
         t0_yr = time.time()
-        for bi in range(n_batches):
+
+        def _fetch_batch(bi: int) -> pd.DataFrame:
             st_batch = station_ids[bi * batch_size : (bi + 1) * batch_size]
             params = [
                 ("tz", "UTC"),
@@ -284,16 +295,32 @@ def build_metar_dataset(
                 ("report_type", "1"), ("report_type", "2"),
             ] + [("data", f) for f in IEM_FIELDS] + [("station", s) for s in st_batch]
 
-            txt = _iem_get(session, params, f"{yr} batch {bi+1}/{n_batches}")
+            s_local = requests.Session()
+            s_local.headers.update({"User-Agent": "RegionalFlash/1.0 (meteolibre-dev)"})
+            try:
+                txt = _iem_get(s_local, params, f"{yr} batch {bi+1}/{n_batches}")
+            finally:
+                s_local.close()
             df = _parse_iem_text(txt, lat_min, lat_max, lon_min, lon_max)
-            if not df.empty:
-                snapped = _snap_to_sensor_times(df, sensor_unix_s, time_indices)
+            snapped = _snap_to_sensor_times(df, sensor_unix_s, time_indices) if not df.empty else pd.DataFrame()
+            time.sleep(0.8)
+            return snapped
+
+        year_dfs: list[pd.DataFrame] = []
+        if workers <= 1:
+            for bi in range(n_batches):
+                snapped = _fetch_batch(bi)
                 if not snapped.empty:
                     year_dfs.append(snapped)
-
-            if (bi + 1) % 5 == 0 or (bi + 1) == n_batches:
-                log.info("METAR %d: batch %d/%d done (%.1fs elapsed)", yr, bi + 1, n_batches, time.time() - t0_yr)
-            time.sleep(0.8)
+                if (bi + 1) % 5 == 0 or (bi + 1) == n_batches:
+                    log.info("METAR %d: batch %d/%d done (%.1fs elapsed)", yr, bi + 1, n_batches, time.time() - t0_yr)
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                for done_i, snapped in enumerate(ex.map(_fetch_batch, range(n_batches)), 1):
+                    if not snapped.empty:
+                        year_dfs.append(snapped)
+                    if done_i % 5 == 0 or done_i == n_batches:
+                        log.info("METAR %d: batch %d/%d done (%.1fs elapsed)", yr, done_i, n_batches, time.time() - t0_yr)
 
         y_df = pd.concat(year_dfs, ignore_index=True)
         y_df = y_df.sort_values(["time_idx", "station", "valid_utc"]).drop_duplicates(
@@ -303,7 +330,14 @@ def build_metar_dataset(
         yearly_parquets.append(out_y)
         log.info("Saved METAR %d: %d snapped (+2h) obs -> %s", yr, len(y_df), out_y.name)
 
-    full_df = pd.concat([pd.read_parquet(p) for p in sorted(yearly_parquets)], ignore_index=True)
+    full_parts = []
+    for p in sorted(yearly_parquets):
+        part = pd.read_parquet(p)
+        # Re-snap against current `sensor_unix_s` so reused yearly caches stay aligned if timestamps range expanded
+        part = _snap_to_sensor_times(part.drop(columns=["time_idx"], errors="ignore"), sensor_unix_s, time_indices)
+        if not part.empty:
+            full_parts.append(part)
+    full_df = pd.concat(full_parts, ignore_index=True)
     full_df = full_df.sort_values(["time_idx", "station", "valid_utc"]).drop_duplicates(
         subset=["time_idx", "station"], keep="last"
     )
@@ -320,6 +354,20 @@ def build_metar_dataset(
     obs_df = obs_df[
         ["time_idx", "station_idx", "y", "x", "tmpc", "dwpc", "mslp_anom_hpa", "u10", "v10", "p01m", "valid_utc"]
     ].sort_values(["time_idx", "station_idx"]).reset_index(drop=True)
+
+    # Strict temporal alignment verification against `t_cerra + 2h`
+    obs_unix_s = _to_unix_seconds(obs_df["valid_utc"])
+    target_unix_s = sensor_unix_s[obs_df["time_idx"].to_numpy()]
+    delta_min = (obs_unix_s - target_unix_s) / 60.0
+    if not ((delta_min >= -SNAP_BEFORE_MIN) & (delta_min <= SNAP_AFTER_MIN)).all():
+        raise RuntimeError(
+            f"METAR snapping violated [-{SNAP_BEFORE_MIN}, +{SNAP_AFTER_MIN}] min window: "
+            f"min={delta_min.min():.1f} min, max={delta_min.max():.1f} min"
+        )
+    log.info(
+        "Verified METAR (+2h) alignment: min=%.1f min, median=%.1f min, max=%.1f min relative to t_cerra+2h",
+        float(delta_min.min()), float(np.median(delta_min)), float(delta_min.max()),
+    )
 
     stations_out = processed_dir / "metar_stations.parquet"
     obs_out = processed_dir / "metar_obs_plus2h.parquet"
@@ -339,7 +387,7 @@ def build_metar_dataset(
             repo_id=repo_id,
             repo_type="dataset",
             allow_patterns=["metar_stations.parquet", "metar_obs_plus2h.parquet"],
-            commit_message="Upload European METAR airport observations (+2h offset, 2018-2022)",
+            commit_message="Fix European METAR (+2h) timestamp snapping (datetime64[us] bug, 2018-2022)",
         )
         log.info("METAR uploaded: https://huggingface.co/datasets/%s", repo_id)
 
@@ -349,11 +397,23 @@ def build_metar_dataset(
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     p = argparse.ArgumentParser(description="Download & upload European METAR (+2h) Parquet tables")
+    p.add_argument("--timestamps", type=Path, default=config.PROCESSED_DIR / "timestamps.parquet")
+    p.add_argument("--out-dir", type=Path, default=config.PROCESSED_DIR)
     p.add_argument("--batch-size", type=int, default=40, help="Stations per IEM yearly request")
+    p.add_argument("--workers", type=int, default=1, help="Concurrent IEM batch workers (keep <=3 to avoid 429)")
+    p.add_argument("--overwrite", action="store_true", help="Re-download & overwrite cached yearly METAR parquets")
     p.add_argument("--no-upload", action="store_true")
     p.add_argument("--repo-id", default=config.HF_REPO_ID)
     args = p.parse_args()
-    build_metar_dataset(batch_size=args.batch_size, upload=not args.no_upload, repo_id=args.repo_id)
+    build_metar_dataset(
+        timestamps_path=args.timestamps,
+        processed_dir=args.out_dir,
+        batch_size=args.batch_size,
+        workers=args.workers,
+        overwrite=args.overwrite,
+        upload=not args.no_upload,
+        repo_id=args.repo_id,
+    )
 
 
 if __name__ == "__main__":

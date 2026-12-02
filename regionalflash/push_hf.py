@@ -7,6 +7,7 @@ import argparse
 import json
 import logging
 from pathlib import Path
+import time
 
 from huggingface_hub import HfApi
 import pandas as pd
@@ -81,12 +82,15 @@ ML-ready **5.5 km** pan-European regional weather forecasting dataset built from
 - `sp_anom_hpa`: `hPa - 1000.0`
 
 ## Temporal Splits (Zero Leakage)
-- **`train`:** `2018_H1` .. `2021_H2` (4 years)
+- **`train`:** `2014_H1` .. `2021_H2` (8 years; SatWeave satellite starts `2016_H1`, `2014–2015` have `sat_mask = 0`)
 - **`val`:** `2022_H1` (6 months)
 - **`test`:** `2022_H2` (6 months)
 
-## Future Enrichment
-The `(T_half, 1069, 1069)` Zarr layout is designed so `radar_5km_{{period}}.zarr` and `sat_5km_{{period}}.zarr` can be added later as aligned companion Zarr stores without regenerating CERRA.
+## Companion Observation & Static Stores (+2h offset relative to CERRA)
+- `sat_5km_{{period}}_plus2h.zarr/` — Google SatWeave 11-band geostationary satellite (`2016_H1` .. `2022_H2`)
+- `radar_5km_plus2h.zarr/` — EUMETNET OPERA European radar reflectivity (`2014` .. `2022`, aligned to `timestamps.parquet`)
+- `metar_obs_plus2h.parquet` & `metar_stations.parquet` — European METAR airport observations (`2014` .. `2022`, snapped `[-35, +10]` min to `t_cerra + 2h`)
+- `landcover_5km.zarr/` — ESA WorldCover fractional land-cover + coast distance
 
 ## Source & License
 - Copernicus Climate Change Service (C3S) — CERRA Regional Reanalysis (repacked from `JonasZimmerHHI/cerra_2010_2022`).
@@ -99,32 +103,48 @@ def push_period_to_hub(
     repo_id: str = config.HF_REPO_ID,
     private: bool = False,
     num_workers: int = 8,
+    include_metadata: bool = True,
 ) -> None:
     api = HfApi()
     api.create_repo(repo_id=repo_id, repo_type="dataset", private=private, exist_ok=True)
 
-    state_path = processed_dir / "uploaded_periods.json"
-    uploaded = set(json.loads(state_path.read_text())) if state_path.exists() else set()
-    periods_present = sorted(uploaded | {period})
+    if include_metadata:
+        state_path = processed_dir / "uploaded_periods.json"
+        uploaded = set(json.loads(state_path.read_text())) if state_path.exists() else set()
+        periods_present = sorted(uploaded | {period})
 
-    card = _build_dataset_card(processed_dir, repo_id, periods_present)
-    (processed_dir / "README.md").write_text(card)
+        card = _build_dataset_card(processed_dir, repo_id, periods_present)
+        (processed_dir / "README.md").write_text(card)
 
-    patterns = [
-        f"cerra_5km_{period}.zarr/**",
-        "static_5km.zarr/**",
-        "timestamps.parquet",
-        "norm_stats.json",
-        "README.md",
-    ]
+        patterns = [
+            f"cerra_5km_{period}.zarr/**",
+            "static_5km.zarr/**",
+            "timestamps.parquet",
+            "norm_stats.json",
+            "README.md",
+        ]
+        msg = f"Upload CERRA 5.5 km {period} sharded Zarr v3 + metadata"
+    else:
+        patterns = [f"cerra_5km_{period}.zarr/**"]
+        msg = f"Upload CERRA 5.5 km {period} sharded Zarr v3"
+
     log.info("Uploading period %s -> hf://datasets/%s ...", period, repo_id)
-    api.upload_folder(
-        folder_path=str(processed_dir),
-        repo_id=repo_id,
-        repo_type="dataset",
-        allow_patterns=patterns,
-        commit_message=f"Upload CERRA 5.5 km {period} sharded Zarr v3 + metadata",
-    )
+    for attempt in range(1, 6):
+        try:
+            api.upload_folder(
+                folder_path=str(processed_dir),
+                repo_id=repo_id,
+                repo_type="dataset",
+                allow_patterns=patterns,
+                commit_message=msg,
+            )
+            break
+        except Exception as e:
+            if attempt == 5:
+                raise
+            wait_s = 15 * attempt
+            log.warning("HF upload retry %d/5 for %s (%s), sleeping %ds...", attempt, period, e, wait_s)
+            time.sleep(wait_s)
     log.info("Period %s uploaded: https://huggingface.co/datasets/%s", period, repo_id)
 
 

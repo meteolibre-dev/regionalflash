@@ -32,7 +32,7 @@ from regionalflash.dataset import (
     RegionalFlashMultimodalDataset,
 )
 from regionalflash.flow import project_ar_feedback, sample_tiled_europe
-from regionalflash.model import RegionalFlashJiT3D
+from regionalflash.model import RegionalFlashJiT3D, infer_metar_head_type
 
 log = logging.getLogger(__name__)
 
@@ -163,7 +163,7 @@ def main() -> None:
     p.add_argument("--ckpt", type=Path, required=True)
     p.add_argument("--data-dir", type=Path, default=config.PROCESSED_DIR)
     p.add_argument("--out-dir", type=Path, default=Path("eval_cevenol"))
-    p.add_argument("--start-idx", type=int, default=12254, help="Starting time_idx (default: 2022-03-12 18:00 UTC)")
+    p.add_argument("--start-idx", type=int, default=-1, help="Starting time_idx (-1 = auto-lookup 2022-03-12 18:00 UTC)")
     p.add_argument("--lead-steps", type=int, default=8, help="Number of 3h autoregressive steps (8 = 24h)")
     p.add_argument("--n-members", type=int, default=1, help="Ensemble members")
     p.add_argument("--ode-steps", type=int, default=20)
@@ -193,6 +193,8 @@ def main() -> None:
         depth=c_args.get("depth", 12),
         num_heads=c_args.get("num_heads", 16),
         kv_ctx_noise=0.0,
+        metar_head_type=infer_metar_head_type(ema_sd),
+        metar_head_layers=c_args.get("metar_head_layers", 2),
         c_landcover=c_landcover,
     ).to(device)
     model.load_state_dict(ema_sd)
@@ -206,6 +208,12 @@ def main() -> None:
     if c_landcover > 0 and ds.landcover is None:
         raise FileNotFoundError(f"Checkpoint expects c_landcover={c_landcover}, but landcover_5km.zarr was not found in {args.data_dir}")
     ts_df = pd.read_parquet(Path(args.data_dir) / "timestamps.parquet")
+    if args.start_idx < 0:
+        ts_utc = pd.to_datetime(ts_df["timestamp_utc"], utc=True)
+        matches = ts_df.index[ts_utc == pd.Timestamp("2022-03-12 18:00:00", tz="UTC")]
+        if len(matches) == 0:
+            raise ValueError("Could not find 2022-03-12 18:00 UTC in timestamps.parquet; pass --start-idx explicitly.")
+        args.start_idx = int(ts_df.loc[matches[0], "time_idx"])
 
     cy, cx = 418, 474
     S = min(args.domain_size, ds.ny, ds.nx)

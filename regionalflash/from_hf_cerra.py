@@ -8,6 +8,7 @@ to `meteolibre-dev/regionalflash`, and cleans local Zarr before starting the nex
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import gc
 import json
 import logging
 from pathlib import Path
@@ -132,6 +133,7 @@ def build_period_from_hf(
     processed_dir: Path,
     dl_workers: int = 8,
     t_shard: int = 16,
+    freeze_norm_stats: bool = False,
 ) -> Path:
     period = f"{year}_{half}"
     target_months = HALF_MONTHS[half]
@@ -169,6 +171,8 @@ def build_period_from_hf(
 
             steps = list(ex.map(_dl_and_decode, shard_src_ids))
             X[s0:s1] = np.stack(steps, axis=0)
+            del steps
+            gc.collect()
 
             done_shards.add(shard_id)
             root.attrs["completed_shards"] = sorted(done_shards)
@@ -185,7 +189,7 @@ def build_period_from_hf(
     root.attrs["completed_months"] = [f"{year}-{m:02d}" for m in target_months]
 
     static_zarr = processed_dir / "static_5km.zarr"
-    if year in config.TRAIN_YEARS:
+    if not freeze_norm_stats and year in config.TRAIN_YEARS:
         if not (processed_dir / f"stats_accum_{period}.json").exists():
             accumulate_period_stats(period_zarr, period, processed_dir)
         merge_norm_stats(processed_dir, static_zarr)
@@ -198,12 +202,18 @@ def run_all(
     src_repo: str = config.SOURCE_HF_CERRA_REPO,
     dst_repo: str = config.HF_REPO_ID,
     processed_dir: Path = config.PROCESSED_DIR,
+    timestamps_path: Path | None = None,
     dl_workers: int = 8,
     hf_workers: int = 8,
     upload_and_clean: bool = True,
+    freeze_norm_stats: bool = False,
+    period_only_upload: bool = False,
 ) -> None:
-    timestamps_path = processed_dir / "timestamps.parquet"
-    build_timestamps(f"{min(years)}-01-01", f"{max(years)}-12-31", config.STEP_HOURS, timestamps_path)
+    if timestamps_path is None:
+        timestamps_path = processed_dir / "timestamps.parquet"
+        build_timestamps(f"{min(years)}-01-01", f"{max(years)}-12-31", config.STEP_HOURS, timestamps_path)
+    elif not timestamps_path.exists():
+        build_timestamps(f"{min(years)}-01-01", f"{max(years)}-12-31", config.STEP_HOURS, timestamps_path)
 
     session = _make_session()
     variables, date_to_src_idx = _load_source_index(session, src_repo)
@@ -229,6 +239,7 @@ def run_all(
                 timestamps_path=timestamps_path,
                 processed_dir=processed_dir,
                 dl_workers=dl_workers,
+                freeze_norm_stats=freeze_norm_stats,
             )
 
             if upload_and_clean:
@@ -237,6 +248,7 @@ def run_all(
                     processed_dir=processed_dir,
                     repo_id=dst_repo,
                     num_workers=hf_workers,
+                    include_metadata=not period_only_upload,
                 )
                 uploaded.add(period)
                 state_path.write_text(json.dumps(sorted(uploaded), indent=2))
@@ -247,14 +259,17 @@ def run_all(
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    p = argparse.ArgumentParser(description="Repack CERRA 2018-2022 from Hugging Face into sharded Zarr v3")
-    p.add_argument("--years", type=int, nargs="+", default=[2018, 2019, 2020, 2021, 2022])
+    p = argparse.ArgumentParser(description="Repack CERRA 2014-2022 from Hugging Face into sharded Zarr v3")
+    p.add_argument("--years", type=int, nargs="+", default=[2014, 2015, 2016, 2017, 2018, 2019, 2020, 2021, 2022])
     p.add_argument("--src-repo", default=config.SOURCE_HF_CERRA_REPO)
     p.add_argument("--dst-repo", default=config.HF_REPO_ID)
     p.add_argument("--processed-dir", type=Path, default=config.PROCESSED_DIR)
+    p.add_argument("--timestamps", type=Path, default=None, help="Existing timestamps parquet (skips rebuilding)")
     p.add_argument("--dl-workers", type=int, default=8, help="Concurrent HF download threads")
     p.add_argument("--hf-workers", type=int, default=8, help="Concurrent HF upload threads")
     p.add_argument("--no-upload", action="store_true", help="Skip HF upload & local cleanup")
+    p.add_argument("--freeze-norm-stats", action="store_true", help="Keep norm_stats.json untouched")
+    p.add_argument("--period-only-upload", action="store_true", help="Upload only cerra_5km_{period}.zarr/** without overwriting timestamps/README")
     args = p.parse_args()
 
     run_all(
@@ -262,9 +277,12 @@ def main() -> None:
         src_repo=args.src_repo,
         dst_repo=args.dst_repo,
         processed_dir=args.processed_dir,
+        timestamps_path=args.timestamps,
         dl_workers=args.dl_workers,
         hf_workers=args.hf_workers,
         upload_and_clean=not args.no_upload,
+        freeze_norm_stats=args.freeze_norm_stats,
+        period_only_upload=args.period_only_upload,
     )
 
 

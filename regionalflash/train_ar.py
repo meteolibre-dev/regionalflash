@@ -47,7 +47,7 @@ from .flow import (
     sample_next_step,
     trainer_step,
 )
-from .model import RegionalFlashJiT3D
+from .model import RegionalFlashJiT3D, infer_metar_head_type
 from .train import build_cerra_channel_weights, update_ema
 
 log = logging.getLogger(__name__)
@@ -511,6 +511,8 @@ def main() -> None:
         depth=c_args.get("depth", 12),
         num_heads=c_args.get("num_heads", 16),
         kv_ctx_noise=0.0,
+        metar_head_type=infer_metar_head_type(ema_sd),
+        metar_head_layers=c_args.get("metar_head_layers", 2),
         c_landcover=c_landcover,
     ).to(device)
     model.load_state_dict(ema_sd, strict=True)
