@@ -10,10 +10,12 @@ Features:
 """
 import argparse
 import copy
+import ctypes
 import json
 import logging
 import math
 from pathlib import Path
+import sys
 import time
 
 from huggingface_hub import snapshot_download
@@ -154,7 +156,24 @@ def evaluate(
     return out
 
 
+def _disable_thp_linux() -> None:
+    """Disable Transparent Huge Pages for this process tree (inherited by DataLoader workers).
+
+    Prevents severe multi-minute Linux kernel synchronous compaction stalls (`compact_stall`)
+    on hosts configured with `transparent_hugepage/defrag = [madvise]` when large OS page cache
+    coexists with big DataLoader tensor allocations.
+    """
+    if sys.platform != "linux":
+        return
+    try:
+        libc = ctypes.CDLL(None)
+        libc.prctl(41, 1, 0, 0, 0)  # PR_SET_THP_DISABLE = 41
+    except Exception:
+        pass
+
+
 def main() -> None:
+    _disable_thp_linux()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     p = argparse.ArgumentParser(description="Train RegionalFlash JiT-3D Rectified Flow model")
     p.add_argument("--data-dir", type=Path, default=config.PROCESSED_DIR)
@@ -190,6 +209,7 @@ def main() -> None:
     p.add_argument("--prefetch-factor", type=int, default=1)
     p.add_argument("--mp-context", type=str, default="", help="DataLoader multiprocessing_context (e.g. 'spawn')")
     p.add_argument("--shard-reuse", type=int, default=1, help="Reuse a 16-step Zarr temporal shard N times per worker for faster 256x256 I/O")
+    p.add_argument("--seed", type=int, default=42, help="Base RNG seed for training crops (auto-offset by img_size and start_epoch)")
     p.add_argument("--compile", action="store_true", help="Use torch.compile on model")
     p.add_argument("--resume", type=Path, default=None)
     p.add_argument("--init-from", type=Path, default=None, help="Warm-start model+EMA weights (strict=False) with fresh optimizer")
@@ -281,6 +301,12 @@ def main() -> None:
         global_step = int(ckpt["global_step"])
         best_val = float(ckpt.get("best_val", float("inf")))
         log.info("Resumed from %s (epoch=%d, step=%d)", args.resume, start_epoch, global_step)
+
+    # Distinct training crop seed per stage resolution & resume epoch (val_ds stays fixed at seed=123)
+    train_seed = int(args.seed) + int(args.img_size) * 1000 + int(start_epoch) * 100
+    train_ds.seed = train_seed
+    train_ds.rng = np.random.default_rng(train_seed)
+    log.info("Training dataset RNG seed=%d (val seed=123)", train_seed)
 
     train_model = torch.compile(model) if args.compile else model
     cerra_ch_weights = build_cerra_channel_weights(args.data_dir, device)
