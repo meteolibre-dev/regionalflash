@@ -16,6 +16,7 @@ from safetensors.torch import save_file
 import torch
 
 from regionalflash import config as rf_config
+from regionalflash.model import infer_metar_head_type
 
 log = logging.getLogger("regionalflash.backend.export_weights")
 
@@ -54,6 +55,8 @@ def export_ema_safetensors(
         "depth": int(c_args.get("depth", 12)),
         "num_heads": int(c_args.get("num_heads", 16)),
         "c_landcover": c_landcover,
+        "metar_head_type": infer_metar_head_type(ema_sd),
+        "metar_head_layers": int(c_args.get("metar_head_layers", 2)),
     }
     out_config_json.write_text(json.dumps(model_cfg, indent=2))
     log.info(

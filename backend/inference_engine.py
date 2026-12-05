@@ -28,7 +28,7 @@ import zarr
 from regionalflash import config as rf_config
 from regionalflash.dataset import RADAR_SCALE, SAT_MEAN, SAT_STD
 from regionalflash.flow import project_ar_feedback, sample_tiled_europe
-from regionalflash.model import RegionalFlashJiT3D
+from regionalflash.model import RegionalFlashJiT3D, infer_metar_head_type
 
 from .cog_writer import CerraToEpsg4326COGWriter
 from .config import Config, get_config
@@ -151,6 +151,8 @@ class RegionalFlashInferenceEngine:
             num_heads = int(m_cfg.get("num_heads", 16))
             lc_w = sd.get("landcover_embed.soft_emb.0.weight")
             c_landcover = int(m_cfg.get("c_landcover", int(lc_w.shape[1]) if lc_w is not None else 0))
+            metar_head_type = str(m_cfg.get("metar_head_type") or infer_metar_head_type(sd))
+            metar_head_layers = int(m_cfg.get("metar_head_layers", 2))
         else:
             ckpt = torch.load(model_path, map_location=self.device, weights_only=False)
             c_args = ckpt.get("args", {})
@@ -162,6 +164,8 @@ class RegionalFlashInferenceEngine:
             embed_dim = int(c_args.get("embed_dim", 1024))
             depth = int(c_args.get("depth", 12))
             num_heads = int(c_args.get("num_heads", 16))
+            metar_head_type = infer_metar_head_type(sd)
+            metar_head_layers = int(c_args.get("metar_head_layers", 2))
 
         self.stride = self.cfg.model.stride if self.cfg.model.stride > 0 else (3 * self.tile_size) // 4
         self.model = RegionalFlashJiT3D(
@@ -171,6 +175,8 @@ class RegionalFlashInferenceEngine:
             depth=depth,
             num_heads=num_heads,
             kv_ctx_noise=0.0,
+            metar_head_type=metar_head_type,
+            metar_head_layers=metar_head_layers,
             c_landcover=c_landcover,
         ).to(self.device)
         self.model.load_state_dict(sd, strict=True)
@@ -178,8 +184,8 @@ class RegionalFlashInferenceEngine:
         if c_landcover == 0:
             self.landcover_t = None
         logger.info(
-            "Loaded RegionalFlashJiT3D from %s (tile=%d, stride=%d, landcover=%d, device=%s)",
-            model_path.name, self.tile_size, self.stride, c_landcover, self.device,
+            "Loaded RegionalFlashJiT3D from %s (tile=%d, stride=%d, landcover=%d, metar_head=%s, device=%s)",
+            model_path.name, self.tile_size, self.stride, c_landcover, metar_head_type, self.device,
         )
 
     def _export_step_cogs(
