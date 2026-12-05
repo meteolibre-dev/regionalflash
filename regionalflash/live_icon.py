@@ -4,11 +4,11 @@ Produces the exact 57-channel atmospheric column (`config.DYN_CHANNELS`) expecte
 RegionalFlash at real-time inference (`t0`), ready to be paired with live SatWeave/SEVIRI,
 OPERA radar, and METAR observations at `t0 + 2h`:
 
-  1. Downloads DWD `ICON-EU` (~6.5 km regular-lat-lon, 8 cycles/day: 00/03/.../21 UTC)
-     covering `[29.5N..70.5N, -23.5E..62.5E]`.
-  2. Composites DWD `ICON-Global` (~13 km icosahedral, 4 cycles/day: 00/06/12/18 UTC, using
-     step `003` for intermediate 03/09/15/21 UTC slots) across the outer CERRA LCC corners
-     outside ICON-EU's footprint with a smooth 1.0-degree cosine feathering rim.
+  1. Downloads DWD `ICON-EU` (~6.5 km native icosahedral, 8 cycles/day: 00/03/.../21 UTC)
+     from DWD's `/weather/nwp/v1/m/icon-eu/` Open Data tree.
+  2. Composites DWD `ICON-Global` (~13 km native icosahedral, 4 cycles/day: 00/06/12/18 UTC,
+     using step `003` for intermediate 03/09/15/21 UTC slots) across the outer CERRA LCC
+     corners outside ICON-EU's footprint with a smooth 1.0-degree cosine feathering rim.
   3. Applies an orography-matched hydrostatic adjustment to surface pressure (`sp_anom_hpa`)
      and 2m temperature (`t2m`) using `dz = orog_cerra - orog_icon` so mountainous terrain
      (Alps, Pyrenees, Norway, Cevennes) matches CERRA's `static_5km.zarr` topography.
@@ -32,7 +32,7 @@ import cfgrib
 import numpy as np
 import pandas as pd
 import requests
-from scipy.ndimage import map_coordinates
+from scipy.ndimage import distance_transform_edt
 from scipy.spatial import cKDTree
 import zarr
 
@@ -40,35 +40,32 @@ from . import config
 
 log = logging.getLogger("regionalflash.live_icon")
 
-DWD_ICON_EU_BASE = "https://opendata.dwd.de/weather/nwp/icon-eu/grib"
-DWD_ICON_GL_BASE = "https://opendata.dwd.de/weather/nwp/icon/grib"
+DWD_NWP_V1_BASE = "https://opendata.dwd.de/weather/nwp/v1/m"
+DWD_ICON_EU_BASE = f"{DWD_NWP_V1_BASE}/icon-eu/p"
+DWD_ICON_GL_BASE = f"{DWD_NWP_V1_BASE}/icon/p"
 
-# Verified regular-lat-lon grid of DWD ICON-EU (657 x 1377, ascending lat & lon)
-ICON_EU_LAT_MIN = 29.5
-ICON_EU_LAT_MAX = 70.5
-ICON_EU_LON_MIN = -23.5
-ICON_EU_LON_MAX = 62.5
-ICON_EU_STEP_DEG = 0.0625
-ICON_EU_NY = 657
-ICON_EU_NX = 1377
+# Native ICON-EU icosahedral cell spacing is ~4-6.3 km; CERRA pixels within 10 km of
+# an ICON-EU cell center lie inside the ICON-EU footprint.
+EARTH_RADIUS_KM = 6371.0088
+ICON_EU_INSIDE_MAX_KM = 10.0
 
-# Mapping from canonical CERRA channel specs to DWD directory / GRIB filename tokens
-PL_VAR_TO_DWD: list[tuple[str, str, str]] = [
-    ("t", "t", "T"),
-    ("u", "u", "U"),
-    ("v", "v", "V"),
-    ("r", "relhum", "RELHUM"),
-    ("z", "fi", "FI"),
+# Mapping from canonical CERRA channel specs to DWD v1 uppercase parameter names
+PL_VAR_TO_DWD: list[tuple[str, str]] = [
+    ("t", "T"),
+    ("u", "U"),
+    ("v", "V"),
+    ("r", "RELHUM"),
+    ("z", "FI"),
 ]
 
-SL_VAR_TO_DWD: list[tuple[str, str, str]] = [
-    ("t2m", "t_2m", "T_2M"),
-    ("r2", "relhum_2m", "RELHUM_2M"),
-    ("u10", "u_10m", "U_10M"),
-    ("v10", "v_10m", "V_10M"),
-    ("msl_anom_hpa", "pmsl", "PMSL"),
-    ("sp_anom_hpa", "ps", "PS"),
-    ("tcc", "clct", "CLCT"),
+SL_VAR_TO_DWD: list[tuple[str, str]] = [
+    ("t2m", "T_2M"),
+    ("r2", "RELHUM_2M"),
+    ("u10", "U_10M"),
+    ("v10", "V_10M"),
+    ("msl_anom_hpa", "PMSL"),
+    ("sp_anom_hpa", "PS"),
+    ("tcc", "CLCT"),
 ]
 
 G_ACCEL = 9.80665
@@ -93,48 +90,44 @@ def _make_session(pool_size: int = 24) -> requests.Session:
     return s
 
 
-def _icon_eu_url(run_utc: pd.Timestamp, step_h: int, dwd_dir: str, dwd_tok: str, level_hpa: int | None = None) -> str:
-    hh = run_utc.strftime("%H")
-    ymdhh = run_utc.strftime("%Y%m%d%H")
+def _dwd_v1_url(
+    base: str,
+    run_utc: pd.Timestamp,
+    step_h: int,
+    dwd_param: str,
+    level_hpa: int | None = None,
+) -> str:
+    run_tok = run_utc.strftime("%Y-%m-%dT%H%%3A00")
+    step_tok = f"PT{step_h:03d}H00M.grib2"
     if level_hpa is not None:
-        fname = f"icon-eu_europe_regular-lat-lon_pressure-level_{ymdhh}_{step_h:03d}_{level_hpa}_{dwd_tok}.grib2.bz2"
-    else:
-        fname = f"icon-eu_europe_regular-lat-lon_single-level_{ymdhh}_{step_h:03d}_{dwd_tok}.grib2.bz2"
-    return f"{DWD_ICON_EU_BASE}/{hh}/{dwd_dir}/{fname}"
+        return f"{base}/{dwd_param}/lvt1/100/lv1/{level_hpa * 100}/r/{run_tok}/s/{step_tok}"
+    return f"{base}/{dwd_param}/r/{run_tok}/s/{step_tok}"
 
 
-def _icon_eu_invariant_url(run_utc: pd.Timestamp, dwd_dir: str, dwd_tok: str) -> str:
-    hh = run_utc.strftime("%H")
-    ymdhh = run_utc.strftime("%Y%m%d%H")
-    fname = f"icon-eu_europe_regular-lat-lon_time-invariant_{ymdhh}_{dwd_tok}.grib2.bz2"
-    return f"{DWD_ICON_EU_BASE}/{hh}/{dwd_dir}/{fname}"
+def _icon_eu_url(run_utc: pd.Timestamp, step_h: int, dwd_param: str, level_hpa: int | None = None) -> str:
+    return _dwd_v1_url(DWD_ICON_EU_BASE, run_utc, step_h, dwd_param, level_hpa=level_hpa)
 
 
-def _icon_gl_url(run_utc: pd.Timestamp, step_h: int, dwd_dir: str, dwd_tok: str, level_hpa: int | None = None) -> str:
-    hh = run_utc.strftime("%H")
-    ymdhh = run_utc.strftime("%Y%m%d%H")
-    if level_hpa is not None:
-        fname = f"icon_global_icosahedral_pressure-level_{ymdhh}_{step_h:03d}_{level_hpa}_{dwd_tok}.grib2.bz2"
-    else:
-        fname = f"icon_global_icosahedral_single-level_{ymdhh}_{step_h:03d}_{dwd_tok}.grib2.bz2"
-    return f"{DWD_ICON_GL_BASE}/{hh}/{dwd_dir}/{fname}"
+def _icon_eu_invariant_url(run_utc: pd.Timestamp, dwd_param: str) -> str:
+    return _dwd_v1_url(DWD_ICON_EU_BASE, run_utc, 0, dwd_param, level_hpa=None)
 
 
-def _icon_gl_invariant_url(run_utc: pd.Timestamp, dwd_dir: str, dwd_tok: str) -> str:
-    hh = run_utc.strftime("%H")
-    ymdhh = run_utc.strftime("%Y%m%d%H")
-    fname = f"icon_global_icosahedral_time-invariant_{ymdhh}_{dwd_tok}.grib2.bz2"
-    return f"{DWD_ICON_GL_BASE}/{hh}/{dwd_dir}/{fname}"
+def _icon_gl_url(run_utc: pd.Timestamp, step_h: int, dwd_param: str, level_hpa: int | None = None) -> str:
+    return _dwd_v1_url(DWD_ICON_GL_BASE, run_utc, step_h, dwd_param, level_hpa=level_hpa)
+
+
+def _icon_gl_invariant_url(run_utc: pd.Timestamp, dwd_param: str) -> str:
+    return _dwd_v1_url(DWD_ICON_GL_BASE, run_utc, 0, dwd_param, level_hpa=None)
 
 
 def _download_grib_array(session: requests.Session, url: str, retries: int = 4) -> np.ndarray:
-    """Download a `.grib2.bz2` file from DWD and decode its single 2D/1D field as float32."""
+    """Download a `.grib2` (or `.grib2.bz2`) file from DWD and decode its single field as float32."""
     last_err: Exception | None = None
     for attempt in range(1, retries + 1):
         try:
             r = session.get(url, timeout=45)
             r.raise_for_status()
-            raw = bz2.decompress(r.content)
+            raw = bz2.decompress(r.content) if r.content[:3] == b"BZh" else r.content
             with tempfile.NamedTemporaryFile(suffix=".grib2") as tf:
                 tf.write(raw)
                 tf.flush()
@@ -154,52 +147,81 @@ def _download_grib_array(session: requests.Session, url: str, retries: int = 4) 
 
 def _all_icon_eu_urls(run_utc: pd.Timestamp, step_h: int) -> list[str]:
     urls = [
-        _icon_eu_url(run_utc, step_h, dwd_dir, dwd_tok, level_hpa=lvl)
-        for _, dwd_dir, dwd_tok in PL_VAR_TO_DWD
+        _icon_eu_url(run_utc, step_h, dwd_param, level_hpa=lvl)
+        for _, dwd_param in PL_VAR_TO_DWD
         for lvl in config.PRESSURE_LEVELS_HPA
     ]
-    urls += [_icon_eu_url(run_utc, step_h, dwd_dir, dwd_tok, level_hpa=None) for _, dwd_dir, dwd_tok in SL_VAR_TO_DWD]
+    urls += [_icon_eu_url(run_utc, step_h, dwd_param, level_hpa=None) for _, dwd_param in SL_VAR_TO_DWD]
     return urls
 
 
 def _all_icon_gl_urls(run_utc: pd.Timestamp, step_h: int) -> list[str]:
     urls = [
-        _icon_gl_url(run_utc, step_h, dwd_dir, dwd_tok, level_hpa=lvl)
-        for _, dwd_dir, dwd_tok in PL_VAR_TO_DWD
+        _icon_gl_url(run_utc, step_h, dwd_param, level_hpa=lvl)
+        for _, dwd_param in PL_VAR_TO_DWD
         for lvl in config.PRESSURE_LEVELS_HPA
     ]
-    urls += [_icon_gl_url(run_utc, step_h, dwd_dir, dwd_tok, level_hpa=None) for _, dwd_dir, dwd_tok in SL_VAR_TO_DWD]
+    urls += [_icon_gl_url(run_utc, step_h, dwd_param, level_hpa=None) for _, dwd_param in SL_VAR_TO_DWD]
     return urls
 
 
-def _urls_exist_head(session: requests.Session, urls: list[str], workers: int = 16) -> bool:
+def _urls_exist_head(
+    session: requests.Session,
+    urls: list[str],
+    workers: int = 16,
+    last_failure: list[str] | None = None,
+) -> bool:
     """Fast completeness check via concurrent HTTP HEAD (avoids downloading multi-MB DWD index pages)."""
     # Probe first + last URL synchronously to fail fast on unpublished cycles
     for probe in (urls[0], urls[-1]):
         try:
-            if session.head(probe, timeout=15).status_code != 200:
+            resp = session.head(probe, timeout=15)
+            if resp.status_code != 200:
+                if last_failure is not None:
+                    last_failure[:] = [f"HTTP {resp.status_code} for {probe}"]
                 return False
-        except Exception:
+        except Exception as e:
+            if last_failure is not None:
+                last_failure[:] = [f"{type(e).__name__}: {e} for {probe}"]
             return False
 
-    def _ok(u: str) -> bool:
+    def _ok(u: str) -> tuple[bool, str]:
         try:
-            return session.head(u, timeout=15).status_code == 200
-        except Exception:
-            return False
+            resp = session.head(u, timeout=15)
+            if resp.status_code == 200:
+                return True, ""
+            return False, f"HTTP {resp.status_code} for {u}"
+        except Exception as e:
+            return False, f"{type(e).__name__}: {e} for {u}"
 
     with ThreadPoolExecutor(max_workers=workers) as ex:
-        return all(ex.map(_ok, urls[1:-1]))
+        results = list(ex.map(_ok, urls[1:-1]))
+    for ok, msg in results:
+        if not ok:
+            if last_failure is not None:
+                last_failure[:] = [msg]
+            return False
+    return True
 
 
-def _check_icon_eu_ready(session: requests.Session, run_utc: pd.Timestamp, step_h: int) -> bool:
+def _check_icon_eu_ready(
+    session: requests.Session,
+    run_utc: pd.Timestamp,
+    step_h: int,
+    last_failure: list[str] | None = None,
+) -> bool:
     """Verify all 57 ICON-EU files exist for `(run_utc, step_h)` via fast concurrent HTTP HEAD."""
-    return _urls_exist_head(session, _all_icon_eu_urls(run_utc, step_h))
+    return _urls_exist_head(session, _all_icon_eu_urls(run_utc, step_h), last_failure=last_failure)
 
 
-def _check_icon_gl_ready(session: requests.Session, run_utc: pd.Timestamp, step_h: int) -> bool:
+def _check_icon_gl_ready(
+    session: requests.Session,
+    run_utc: pd.Timestamp,
+    step_h: int,
+    last_failure: list[str] | None = None,
+) -> bool:
     """Verify all 57 ICON-Global files exist for `(run_utc, step_h)` via fast concurrent HTTP HEAD."""
-    return _urls_exist_head(session, _all_icon_gl_urls(run_utc, step_h))
+    return _urls_exist_head(session, _all_icon_gl_urls(run_utc, step_h), last_failure=last_failure)
 
 
 def resolve_icon_cycle(
@@ -224,6 +246,7 @@ def resolve_icon_cycle(
             raise ValueError(f"target_valid_utc must lie on a 3-hourly UTC slot (00..21), got {t0}")
         candidates = [t0]
 
+    last_failure: list[str] = []
     for t0 in candidates:
         # 1. Resolve ICON-EU (prefer step 000 analysis; optional fallback to (t0-3h) step 003)
         eu_candidates = [(t0, 0)]
@@ -232,7 +255,7 @@ def resolve_icon_cycle(
 
         eu_match: tuple[pd.Timestamp, int] | None = None
         for eu_run, eu_step in eu_candidates:
-            if _check_icon_eu_ready(session, eu_run, eu_step):
+            if _check_icon_eu_ready(session, eu_run, eu_step, last_failure=last_failure):
                 eu_match = (eu_run, eu_step)
                 break
         if eu_match is None:
@@ -247,7 +270,7 @@ def resolve_icon_cycle(
 
         gl_match: tuple[pd.Timestamp, int] | None = None
         for gl_run, gl_step in gl_candidates:
-            if _check_icon_gl_ready(session, gl_run, gl_step):
+            if _check_icon_gl_ready(session, gl_run, gl_step, last_failure=last_failure):
                 gl_match = (gl_run, gl_step)
                 break
         if gl_match is None:
@@ -261,8 +284,9 @@ def resolve_icon_cycle(
             gl_step_h=gl_match[1],
         )
 
+    detail = f"; last probe failure: {last_failure[0]}" if last_failure else ""
     raise RuntimeError(
-        f"No complete ICON-EU + ICON-Global cycle found on DWD for candidates {[str(c) for c in candidates]}"
+        f"No complete ICON-EU + ICON-Global cycle found on DWD for candidates {[str(c) for c in candidates]}{detail}"
     )
 
 
@@ -274,7 +298,7 @@ def _latlon_to_unit_xyz(lat_deg: np.ndarray, lon_deg: np.ndarray) -> np.ndarray:
 
 
 class IconToCerraRegridder:
-    """Fast cached regridder compositing ICON-EU (6.5 km) + ICON-Global (13 km) onto CERRA (1069x1069)."""
+    """Fast cached regridder compositing native icosahedral ICON-EU (6.5 km) + ICON-Global (13 km) onto CERRA (1069x1069)."""
 
     def __init__(
         self,
@@ -293,41 +317,49 @@ class IconToCerraRegridder:
         self.cerra_lon = np.asarray(s_root["longitude"], dtype=np.float64)
         self.cerra_orog = np.asarray(s_root["static"][0], dtype=np.float32)  # meters
 
-        # 1. Exact floating-point coordinates into ICON-EU regular lat-lon (657 x 1377)
-        row_eu = (self.cerra_lat - ICON_EU_LAT_MIN) / ICON_EU_STEP_DEG
-        col_eu = (self.cerra_lon - ICON_EU_LON_MIN) / ICON_EU_STEP_DEG
-        self.eu_coords = np.stack([row_eu, col_eu], axis=0)  # (2, 1069, 1069)
+        self.w_eu: np.ndarray | None = None
+        self.need_eu_mask: np.ndarray | None = None
+        self.need_eu_ys: np.ndarray | None = None
+        self.need_eu_xs: np.ndarray | None = None
+        self.need_gl_mask: np.ndarray | None = None
+        self.need_gl_ys: np.ndarray | None = None
+        self.need_gl_xs: np.ndarray | None = None
 
-        # 2. Smooth cosine feathering mask: 1.0 deep inside ICON-EU, 0.0 outside, smooth over `blend_deg`
-        d_south = self.cerra_lat - ICON_EU_LAT_MIN
-        d_north = ICON_EU_LAT_MAX - self.cerra_lat
-        d_west = self.cerra_lon - ICON_EU_LON_MIN
-        d_east = ICON_EU_LON_MAX - self.cerra_lon
-        d_edge = np.minimum(np.minimum(d_south, d_north), np.minimum(d_west, d_east))
-        ramp = np.clip(d_edge / max(self.blend_deg, 1e-3), 0.0, 1.0)
-        self.w_eu = (0.5 * (1.0 - np.cos(np.pi * ramp))).astype(np.float32)  # (1069, 1069)
-
-        self.need_gl_mask = self.w_eu < 1.0
-        self.need_gl_ys, self.need_gl_xs = np.nonzero(self.need_gl_mask)
-
+        self._eu_idx: np.ndarray | None = None
+        self._eu_weights: np.ndarray | None = None
         self._gl_idx: np.ndarray | None = None
         self._gl_weights: np.ndarray | None = None
+        self._eu_ncells: int = 0
+        self._gl_ncells: int = 0
         self._icon_orog_cerra: np.ndarray | None = None
 
     def _cache_path(self) -> Path:
-        return self.cache_dir / f"icon_regrid_cache_b{self.blend_deg:g}_k{self.gl_k_neighbors}.npz"
+        return self.cache_dir / f"icon_v1_ico_regrid_cache_b{self.blend_deg:g}_k{self.gl_k_neighbors}.npz"
+
+    def _set_masks_from_weights(self, w_eu: np.ndarray) -> None:
+        self.w_eu = w_eu.astype(np.float32, copy=False)
+        self.need_eu_mask = self.w_eu > 0.0
+        self.need_eu_ys, self.need_eu_xs = np.nonzero(self.need_eu_mask)
+        self.need_gl_mask = self.w_eu < 1.0
+        self.need_gl_ys, self.need_gl_xs = np.nonzero(self.need_gl_mask)
 
     def ensure_initialized(self, session: requests.Session, spec: IconRunSpec) -> None:
-        """Load or build cached ICON-Global corner interpolation weights & composite ICON orography."""
-        if self._gl_idx is not None and self._icon_orog_cerra is not None:
+        """Load or build cached native icosahedral ICON-EU + ICON-Global kNN weights & composite HSURF."""
+        if self._eu_idx is not None and self._gl_idx is not None and self._icon_orog_cerra is not None:
             return
 
         cache_path = self._cache_path()
         if cache_path.exists():
             z = np.load(cache_path)
+            self._set_masks_from_weights(z["w_eu"])
+            self._eu_idx = z["eu_idx"]
+            self._eu_weights = z["eu_weights"]
             self._gl_idx = z["gl_idx"]
             self._gl_weights = z["gl_weights"]
+            self._eu_ncells = int(z["eu_ncells"])
+            self._gl_ncells = int(z["gl_ncells"])
             self._icon_orog_cerra = z["icon_orog_cerra"]
+            assert self.w_eu is not None and self.need_gl_mask is not None
             log.info(
                 "Loaded ICON->CERRA regrid cache from %s (%.1f%% pure ICON-EU, %.1f%% blended/global)",
                 cache_path,
@@ -336,56 +368,98 @@ class IconToCerraRegridder:
             )
             return
 
-        log.info("Building one-time ICON-Global corner kNN cache + composite HSURF (saved to %s)...", cache_path)
+        log.info(
+            "Building one-time native icosahedral ICON-EU + ICON-Global kNN cache & composite HSURF (saved to %s)...",
+            cache_path,
+        )
         t0 = time.time()
-        eu_hsurf_url = _icon_eu_invariant_url(spec.eu_run_utc, "hsurf", "HSURF")
-        gl_clat_url = _icon_gl_invariant_url(spec.gl_run_utc, "clat", "CLAT")
-        gl_clon_url = _icon_gl_invariant_url(spec.gl_run_utc, "clon", "CLON")
-        gl_hsurf_url = _icon_gl_invariant_url(spec.gl_run_utc, "hsurf", "HSURF")
+        eu_clat_url = _icon_eu_invariant_url(spec.eu_run_utc, "CLAT")
+        eu_clon_url = _icon_eu_invariant_url(spec.eu_run_utc, "CLON")
+        eu_hsurf_url = _icon_eu_invariant_url(spec.eu_run_utc, "HSURF")
+        gl_clat_url = _icon_gl_invariant_url(spec.gl_run_utc, "CLAT")
+        gl_clon_url = _icon_gl_invariant_url(spec.gl_run_utc, "CLON")
+        gl_hsurf_url = _icon_gl_invariant_url(spec.gl_run_utc, "HSURF")
 
-        with ThreadPoolExecutor(max_workers=4) as ex:
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            f_eu_lat = ex.submit(_download_grib_array, session, eu_clat_url)
+            f_eu_lon = ex.submit(_download_grib_array, session, eu_clon_url)
             f_eu_h = ex.submit(_download_grib_array, session, eu_hsurf_url)
-            f_clat = ex.submit(_download_grib_array, session, gl_clat_url)
-            f_clon = ex.submit(_download_grib_array, session, gl_clon_url)
+            f_gl_lat = ex.submit(_download_grib_array, session, gl_clat_url)
+            f_gl_lon = ex.submit(_download_grib_array, session, gl_clon_url)
             f_gl_h = ex.submit(_download_grib_array, session, gl_hsurf_url)
-            eu_hsurf = f_eu_h.result()
-            gl_clat = f_clat.result().ravel()
-            gl_clon = f_clon.result().ravel()
+            eu_clat = f_eu_lat.result().ravel()
+            eu_clon = f_eu_lon.result().ravel()
+            eu_hsurf = f_eu_h.result().ravel()
+            gl_clat = f_gl_lat.result().ravel()
+            gl_clon = f_gl_lon.result().ravel()
             gl_hsurf = f_gl_h.result().ravel()
 
-        # Restrict KD-tree build to ICON-Global cells inside a generous Europe bounding box for speed
+        self._eu_ncells = int(eu_clat.size)
+        self._gl_ncells = int(gl_clat.size)
+
+        # 1. Build ICON-EU kNN on native icosahedral mesh and derive smooth cosine feathering mask
+        eu_lon_wrap = ((eu_clon + 180.0) % 360.0) - 180.0
+        eu_xyz = _latlon_to_unit_xyz(eu_clat, eu_lon_wrap)
+        eu_tree = cKDTree(eu_xyz)
+
+        cerra_lon_wrap = ((self.cerra_lon + 180.0) % 360.0) - 180.0
+        cerra_xyz = _latlon_to_unit_xyz(self.cerra_lat.ravel(), cerra_lon_wrap.ravel())
+
+        eu_dists_all, eu_nn_all = eu_tree.query(cerra_xyz, k=self.gl_k_neighbors, workers=-1)
+        if self.gl_k_neighbors == 1:
+            eu_dists_all = eu_dists_all[:, None]
+            eu_nn_all = eu_nn_all[:, None]
+
+        # Great-circle distance from nearest ICON-EU cell center identifies true native domain footprint
+        d1_km = 2.0 * EARTH_RADIUS_KM * np.arcsin(np.clip(0.5 * eu_dists_all[:, 0], 0.0, 1.0))
+        in_eu = (d1_km <= ICON_EU_INSIDE_MAX_KM).reshape(self.cerra_lat.shape)
+        dist_in_px = distance_transform_edt(in_eu)
+        blend_px = max((self.blend_deg * 111.195) / config.RESOLUTION_KM, 1e-3)
+        ramp = np.clip(dist_in_px / blend_px, 0.0, 1.0)
+        w_eu = (0.5 * (1.0 - np.cos(np.pi * ramp))).astype(np.float32)
+        self._set_masks_from_weights(w_eu)
+
+        assert self.need_eu_mask is not None and self.need_gl_mask is not None
+        need_eu_flat = self.need_eu_mask.ravel()
+        eu_d_sub = eu_dists_all[need_eu_flat]
+        inv_eu_d = 1.0 / np.maximum(eu_d_sub, 1e-7) ** 2
+        self._eu_weights = (inv_eu_d / inv_eu_d.sum(axis=1, keepdims=True)).astype(np.float32)
+        self._eu_idx = eu_nn_all[need_eu_flat].astype(np.int32)
+
+        # 2. Restrict ICON-Global KD-tree build to cells inside a generous Europe bounding box for speed
         gl_lon_wrap = ((gl_clon + 180.0) % 360.0) - 180.0
         sub_mask = (gl_clat >= 15.0) & (gl_clat <= 82.0) & (gl_lon_wrap >= -70.0) & (gl_lon_wrap <= 90.0)
         sub_orig_idx = np.nonzero(sub_mask)[0].astype(np.int32)
 
         gl_xyz = _latlon_to_unit_xyz(gl_clat[sub_mask], gl_lon_wrap[sub_mask])
-        tree = cKDTree(gl_xyz)
+        gl_tree = cKDTree(gl_xyz)
 
-        tgt_lat = self.cerra_lat[self.need_gl_mask]
-        tgt_lon = self.cerra_lon[self.need_gl_mask]
-        tgt_xyz = _latlon_to_unit_xyz(tgt_lat, tgt_lon)
-
-        dists, local_nn = tree.query(tgt_xyz, k=self.gl_k_neighbors, workers=-1)
+        tgt_xyz = _latlon_to_unit_xyz(self.cerra_lat[self.need_gl_mask], cerra_lon_wrap[self.need_gl_mask])
+        gl_dists, local_nn = gl_tree.query(tgt_xyz, k=self.gl_k_neighbors, workers=-1)
         if self.gl_k_neighbors == 1:
-            dists = dists[:, None]
+            gl_dists = gl_dists[:, None]
             local_nn = local_nn[:, None]
 
         # Inverse-distance weighting (sharp p=2 power preserves gradients well without ringing)
-        inv_d = 1.0 / np.maximum(dists, 1e-7) ** 2
-        weights = (inv_d / inv_d.sum(axis=1, keepdims=True)).astype(np.float32)
-        gl_idx = sub_orig_idx[local_nn]  # (N_need, K) int32 global cell indices
+        inv_gl_d = 1.0 / np.maximum(gl_dists, 1e-7) ** 2
+        self._gl_weights = (inv_gl_d / inv_gl_d.sum(axis=1, keepdims=True)).astype(np.float32)
+        self._gl_idx = sub_orig_idx[local_nn]  # (N_need_gl, K) int32 global cell indices
 
-        self._gl_idx = gl_idx
-        self._gl_weights = weights
         self._icon_orog_cerra = self.composite_field(eu_hsurf, gl_hsurf)
 
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         np.savez_compressed(
             cache_path,
+            w_eu=self.w_eu,
+            eu_idx=self._eu_idx,
+            eu_weights=self._eu_weights,
             gl_idx=self._gl_idx,
             gl_weights=self._gl_weights,
+            eu_ncells=np.int32(self._eu_ncells),
+            gl_ncells=np.int32(self._gl_ncells),
             icon_orog_cerra=self._icon_orog_cerra,
         )
+        assert self.need_gl_ys is not None and self.w_eu is not None
         log.info(
             "Built ICON->CERRA cache in %.1fs (%d corner/blend px out of %d; pure ICON-EU=%.1f%%)",
             time.time() - t0,
@@ -395,25 +469,30 @@ class IconToCerraRegridder:
         )
 
     def composite_field(self, eu_field: np.ndarray, gl_field: np.ndarray) -> np.ndarray:
-        """Bilinearly regrid ICON-EU + IDW-regrid ICON-Global corners and cosine-blend onto (1069, 1069)."""
-        assert self._gl_idx is not None and self._gl_weights is not None
-        assert eu_field.shape == (ICON_EU_NY, ICON_EU_NX), f"Unexpected ICON-EU shape {eu_field.shape}"
-
-        eu_interp = map_coordinates(
-            eu_field.astype(np.float32, copy=False),
-            self.eu_coords,
-            order=1,
-            mode="nearest",
-        ).astype(np.float32)
-
-        gl_flat = gl_field.ravel()
-        gl_vals = (gl_flat[self._gl_idx] * self._gl_weights).sum(axis=1, dtype=np.float32)
-
-        out = eu_interp
-        w = self.w_eu[self.need_gl_ys, self.need_gl_xs]
-        out[self.need_gl_ys, self.need_gl_xs] = (
-            w * eu_interp[self.need_gl_ys, self.need_gl_xs] + (1.0 - w) * gl_vals
+        """IDW-regrid native icosahedral ICON-EU + ICON-Global corners and cosine-blend onto (1069, 1069)."""
+        assert (
+            self.w_eu is not None
+            and self._eu_idx is not None
+            and self._eu_weights is not None
+            and self._gl_idx is not None
+            and self._gl_weights is not None
+            and self.need_eu_ys is not None
+            and self.need_eu_xs is not None
+            and self.need_gl_ys is not None
+            and self.need_gl_xs is not None
         )
+        eu_flat = eu_field.ravel()
+        gl_flat = gl_field.ravel()
+        assert eu_flat.size == self._eu_ncells, f"Unexpected ICON-EU size {eu_flat.size} (expected {self._eu_ncells})"
+        assert gl_flat.size == self._gl_ncells, f"Unexpected ICON-Global size {gl_flat.size} (expected {self._gl_ncells})"
+
+        out = np.zeros(self.cerra_lat.shape, dtype=np.float32)
+        eu_vals = (eu_flat[self._eu_idx] * self._eu_weights).sum(axis=1, dtype=np.float32)
+        out[self.need_eu_ys, self.need_eu_xs] = eu_vals
+
+        gl_vals = (gl_flat[self._gl_idx] * self._gl_weights).sum(axis=1, dtype=np.float32)
+        w = self.w_eu[self.need_gl_ys, self.need_gl_xs]
+        out[self.need_gl_ys, self.need_gl_xs] = w * out[self.need_gl_ys, self.need_gl_xs] + (1.0 - w) * gl_vals
         return out
 
 
@@ -494,7 +573,7 @@ def fetch_icon_57ch(
     # Build ordered 57-channel download jobs matching `config.DYN_CHANNELS` exactly
     jobs: list[tuple[int, str, str, str, str]] = []
     ch = 0
-    for short, dwd_dir, dwd_tok in PL_VAR_TO_DWD:
+    for short, dwd_param in PL_VAR_TO_DWD:
         for lvl in config.PRESSURE_LEVELS_HPA:
             ch_name = f"{short}_{lvl}"
             assert config.DYN_CHANNELS[ch] == ch_name, f"Channel mismatch at {ch}: {config.DYN_CHANNELS[ch]} != {ch_name}"
@@ -502,19 +581,19 @@ def fetch_icon_57ch(
                 ch,
                 ch_name,
                 short,
-                _icon_eu_url(spec.eu_run_utc, spec.eu_step_h, dwd_dir, dwd_tok, level_hpa=lvl),
-                _icon_gl_url(spec.gl_run_utc, spec.gl_step_h, dwd_dir, dwd_tok, level_hpa=lvl),
+                _icon_eu_url(spec.eu_run_utc, spec.eu_step_h, dwd_param, level_hpa=lvl),
+                _icon_gl_url(spec.gl_run_utc, spec.gl_step_h, dwd_param, level_hpa=lvl),
             ))
             ch += 1
 
-    for ch_name, dwd_dir, dwd_tok in SL_VAR_TO_DWD:
+    for ch_name, dwd_param in SL_VAR_TO_DWD:
         assert config.DYN_CHANNELS[ch] == ch_name, f"Channel mismatch at {ch}: {config.DYN_CHANNELS[ch]} != {ch_name}"
         jobs.append((
             ch,
             ch_name,
             ch_name,
-            _icon_eu_url(spec.eu_run_utc, spec.eu_step_h, dwd_dir, dwd_tok, level_hpa=None),
-            _icon_gl_url(spec.gl_run_utc, spec.gl_step_h, dwd_dir, dwd_tok, level_hpa=None),
+            _icon_eu_url(spec.eu_run_utc, spec.eu_step_h, dwd_param, level_hpa=None),
+            _icon_gl_url(spec.gl_run_utc, spec.gl_step_h, dwd_param, level_hpa=None),
         ))
         ch += 1
     assert ch == config.N_DYN_CHANNELS
