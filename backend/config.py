@@ -27,11 +27,11 @@ class GCPConfig(BaseModel):
 class ModelConfig(BaseModel):
     model_gcs_path: str = (
         "gs://eumetsat_mtg_preprocess/regionalflash/assets/"
-        "jit3d_W1024_D12_LC_512_ep16_ema_bf16.safetensors"
+        "jit3d_W1024_D12_LC_v3_8yr_convgru_512_joint_ep12_last_ema_bf16.safetensors"
     )
     model_config_gcs_path: str = (
         "gs://eumetsat_mtg_preprocess/regionalflash/assets/"
-        "jit3d_W1024_D12_LC_512_ep16_config.json"
+        "jit3d_W1024_D12_LC_v3_8yr_convgru_512_joint_ep12_last_config.json"
     )
     model_path: str = "/tmp/regionalflash_cache/model_ema_bf16.safetensors"
     model_config_path: str = "/tmp/regionalflash_cache/model_config.json"
@@ -80,12 +80,12 @@ class Config(BaseModel):
                 model_gcs_path=os.getenv(
                     "MODEL_GCS_PATH",
                     "gs://eumetsat_mtg_preprocess/regionalflash/assets/"
-                    "jit3d_W1024_D12_LC_512_ep16_ema_bf16.safetensors",
+                    "jit3d_W1024_D12_LC_v3_8yr_convgru_512_joint_ep12_last_ema_bf16.safetensors",
                 ),
                 model_config_gcs_path=os.getenv(
                     "MODEL_CONFIG_GCS_PATH",
                     "gs://eumetsat_mtg_preprocess/regionalflash/assets/"
-                    "jit3d_W1024_D12_LC_512_ep16_config.json",
+                    "jit3d_W1024_D12_LC_v3_8yr_convgru_512_joint_ep12_last_config.json",
                 ),
                 model_path=os.getenv("MODEL_PATH", "/tmp/regionalflash_cache/model_ema_bf16.safetensors"),
                 model_config_path=os.getenv("MODEL_CONFIG_PATH", "/tmp/regionalflash_cache/model_config.json"),

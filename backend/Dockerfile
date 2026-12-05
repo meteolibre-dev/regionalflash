@@ -31,12 +31,12 @@ ENV GCP_SOURCE_PREFIX=regionalflash/inputs
 ENV GCP_ASSETS_PREFIX=regionalflash/assets
 ENV GCP_DEST_BUCKET=inference_result_flashedges_forecast
 ENV GCP_DEST_PREFIX=forecasts
-ENV MODEL_GCS_PATH=gs://eumetsat_mtg_preprocess/regionalflash/assets/jit3d_W1024_D12_LC_512_ep16_ema_bf16.safetensors
-ENV MODEL_CONFIG_GCS_PATH=gs://eumetsat_mtg_preprocess/regionalflash/assets/jit3d_W1024_D12_LC_512_ep16_config.json
+ENV MODEL_GCS_PATH=gs://eumetsat_mtg_preprocess/regionalflash/assets/jit3d_W1024_D12_LC_v3_8yr_convgru_512_joint_ep12_last_ema_bf16.safetensors
+ENV MODEL_CONFIG_GCS_PATH=gs://eumetsat_mtg_preprocess/regionalflash/assets/jit3d_W1024_D12_LC_v3_8yr_convgru_512_joint_ep12_last_config.json
 ENV SOLVER=heun
 ENV ODE_STEPS=11
 ENV T_POWER=1.0
-ENV LEAD_STEPS=8
+ENV LEAD_STEPS=16
 ENV TILE_BATCH_SIZE=9
 
 CMD ["python3", "-m", "backend.main", "--mode=cli"]

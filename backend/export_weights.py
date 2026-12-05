@@ -78,7 +78,7 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     p = argparse.ArgumentParser(description="Export compact bf16 EMA safetensors & upload RegionalFlash assets to GCS")
     p.add_argument("--ckpt", type=Path, default=None, help="Local .pt checkpoint (downloads from HF if omitted)")
-    p.add_argument("--hf-ckpt", type=str, default="jit3d_W1024_D12_LC_512_ep16_best.pt")
+    p.add_argument("--hf-ckpt", type=str, default="jit3d_W1024_D12_LC_v3_8yr_convgru_512_joint_ep12_last.pt")
     p.add_argument("--data-dir", type=Path, default=rf_config.PROCESSED_DIR)
     p.add_argument("--out-dir", type=Path, default=rf_config.DATA_DIR / "exported_assets")
     p.add_argument("--dtype", choices=["bfloat16", "float16", "float32"], default="bfloat16")
