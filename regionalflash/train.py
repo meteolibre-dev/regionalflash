@@ -191,6 +191,12 @@ def main() -> None:
     p.add_argument("--kv-ctx-noise", type=float, default=0.0)
     p.add_argument("--metar-head-type", choices=["convgru", "conv"], default="convgru")
     p.add_argument("--metar-head-layers", type=int, default=2)
+    p.add_argument(
+        "--metar-trunk-grad-scale",
+        type=float,
+        default=0.0,
+        help="Scale of METAR loss gradient flowing into DiT trunk (0.0=detached, 0.15=soft joint fine-tune, 1.0=full)",
+    )
 
     # Training recipe
     p.add_argument("--epochs", type=int, default=30)
@@ -270,13 +276,16 @@ def main() -> None:
         kv_ctx_noise=args.kv_ctx_noise,
         metar_head_type=args.metar_head_type,
         metar_head_layers=args.metar_head_layers,
+        metar_trunk_grad_scale=args.metar_trunk_grad_scale,
         c_landcover=c_landcover,
     ).to(device)
 
     n_params = sum(p.numel() for p in model.parameters()) / 1e6
-    log.info("RegionalFlashJiT3D: %.2fM params (img=%d, dim=%d, depth=%d, heads=%d, patch=(1,%d,%d), landcover=%d, metar_head=%s/%dL)",
-             n_params, args.img_size, args.embed_dim, args.depth, args.num_heads, args.patch_xy, args.patch_xy, c_landcover,
-             args.metar_head_type, args.metar_head_layers)
+    log.info(
+        "RegionalFlashJiT3D: %.2fM params (img=%d, dim=%d, depth=%d, heads=%d, patch=(1,%d,%d), landcover=%d, metar_head=%s/%dL, metar_trunk_grad_scale=%.3f)",
+        n_params, args.img_size, args.embed_dim, args.depth, args.num_heads, args.patch_xy, args.patch_xy, c_landcover,
+        args.metar_head_type, args.metar_head_layers, model.metar_trunk_grad_scale,
+    )
 
     ema_model = copy.deepcopy(model).eval()
     for p_ema in ema_model.parameters():

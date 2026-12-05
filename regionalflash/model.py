@@ -753,6 +753,7 @@ class RegionalFlashJiT3D(nn.Module):
         metar_head_layers: int = 2,
         metar_head_kernel: int = 3,
         isolate_metar_grad: bool = True,
+        metar_trunk_grad_scale: float | None = None,
         c_landcover: int = 0,
     ):
         super().__init__()
@@ -765,6 +766,11 @@ class RegionalFlashJiT3D(nn.Module):
         self.time_emb_dim = time_emb_dim
         self.kv_ctx_noise = float(kv_ctx_noise)
         self.isolate_metar_grad = bool(isolate_metar_grad)
+        if metar_trunk_grad_scale is None:
+            self.metar_trunk_grad_scale = 0.0 if self.isolate_metar_grad else 1.0
+        else:
+            self.metar_trunk_grad_scale = max(0.0, float(metar_trunk_grad_scale))
+            self.isolate_metar_grad = (self.metar_trunk_grad_scale <= 0.0)
         self.metar_head_type = str(metar_head_type)
 
         H, W = img_size
@@ -931,8 +937,14 @@ class RegionalFlashJiT3D(nn.Module):
         target_tokens = tokens[:, n_tpf:, :]
 
         pred_grid = self.head_grid(target_tokens, H=H, W=W)  # (B, 69, H, W)
+        s = self.metar_trunk_grad_scale
         if self.metar_head_type == "convgru":
-            metar_tokens = tokens.detach() if self.isolate_metar_grad else tokens
+            if s <= 0.0:
+                metar_tokens = tokens.detach()
+            elif s == 1.0:
+                metar_tokens = tokens
+            else:
+                metar_tokens = s * tokens + (1.0 - s) * tokens.detach()
             pred_metar = self.head_metar(
                 metar_tokens,
                 ctx_metar,
@@ -943,6 +955,11 @@ class RegionalFlashJiT3D(nn.Module):
                 land_feat=land_pix,
             )
         else:
-            metar_tokens = target_tokens.detach() if self.isolate_metar_grad else target_tokens
+            if s <= 0.0:
+                metar_tokens = target_tokens.detach()
+            elif s == 1.0:
+                metar_tokens = target_tokens
+            else:
+                metar_tokens = s * target_tokens + (1.0 - s) * target_tokens.detach()
             pred_metar = self.head_metar(metar_tokens, ctx_metar, noisy_metar, ctx_metar_mask, static, land_feat=land_pix)
         return pred_grid, pred_metar
