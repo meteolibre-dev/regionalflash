@@ -40,7 +40,9 @@ class ModelConfig(BaseModel):
     t_power: float = 1.0
     lead_steps: int = 16  # 16 x 3h = 48h
     tile_batch_size: int = 9
-    stride: int = 0  # 0 = auto (3/4 of tile_size)
+    stride: int = 0  # 0 = auto (~3/4 of tile_size shifted off multiples of patch_xy)
+    patch_dither: bool = True
+    final_step_shifts: int = 2  # 1, 2 (+1 NFE diagonal half-patch), or 4 (+3 NFEs 2x2)
     seed: int = 42
 
 
@@ -95,6 +97,8 @@ class Config(BaseModel):
                 lead_steps=int(os.getenv("LEAD_STEPS", "16")),
                 tile_batch_size=int(os.getenv("TILE_BATCH_SIZE", "9")),
                 stride=int(os.getenv("TILE_STRIDE", "0")),
+                patch_dither=os.getenv("PATCH_DITHER", "true").strip().lower() not in ("0", "false", "no"),
+                final_step_shifts=int(os.getenv("FINAL_STEP_SHIFTS", "2")),
                 seed=int(os.getenv("SEED", "42")),
             ),
             cog=COGConfig(

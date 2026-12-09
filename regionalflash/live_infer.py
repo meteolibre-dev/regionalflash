@@ -27,7 +27,13 @@ import pandas as pd
 import zarr
 
 from . import config
-from .dataset import METAR_MEAN, METAR_STD, RADAR_SCALE, SAT_MEAN, SAT_STD
+from .dataset import (
+    DEFAULT_NORM_VERSION,
+    ObsNormProfile,
+    get_norm_profile,
+    load_cerra_delta_scale,
+    renormalize_obs_arrays,
+)
 from .live_icon import fetch_icon_57ch
 from .live_obs import _make_session, fetch_live_metar, fetch_live_opera_radar, fetch_live_satellite
 
@@ -76,6 +82,7 @@ def _plot_live_inputs(
     metar_norm: np.ndarray,
     metar_mask: np.ndarray,
     lsm: np.ndarray,
+    norm_profile: ObsNormProfile | None = None,
 ) -> None:
     """Save a 5-panel summary of the ingested live initial conditions (ICON + SatWeave + OPERA + METAR)."""
     try:
@@ -85,11 +92,12 @@ def _plot_live_inputs(
     except ImportError:
         log.warning("matplotlib not installed; skipping input summary plot %s", out_png)
         return
+    prof = norm_profile or get_norm_profile(DEFAULT_NORM_VERSION)
     t2m = phys_57[config.DYN_CHANNELS.index("t2m")]
     msl = phys_57[config.DYN_CHANNELS.index("msl_anom_hpa")] + 1013.25
     z500 = phys_57[config.DYN_CHANNELS.index("z_500")]
     dbz = radar_phys[0]
-    ir11 = sat_norm[8] * float(SAT_STD[8]) + float(SAT_MEAN[8])
+    ir11 = prof.denormalize_sat(sat_norm[8], band_idx=8)
     ts_obs_str = (t0_utc + pd.Timedelta(hours=2)).strftime("%Y-%m-%d %H:%M UTC")
 
     step = 2
@@ -120,7 +128,7 @@ def _plot_live_inputs(
     axes[4].set_facecolor("#1a1f29")
     axes[4].contour(lsm[::step, ::step], levels=[0.5], colors=["#bbbbbb"], linewidths=0.5, alpha=0.8)
     ys, xs = np.nonzero(metar_mask[0])
-    met_t2m_c = metar_norm[0, ys, xs] * float(METAR_STD[0]) + float(METAR_MEAN[0])
+    met_t2m_c = prof.denormalize_metar(metar_norm[0, ys, xs], ch_idx=0)
     sc = axes[4].scatter(xs / step, ys / step, c=met_t2m_c, cmap="turbo", vmin=-15, vmax=25, s=4, alpha=0.9)
     axes[4].set_xlim(0, config.GRID_NX / step)
     axes[4].set_ylim(0, config.GRID_NY / step)
@@ -148,11 +156,13 @@ def _plot_live_forecast(
     show_steps: list[int],
     yslice: slice,
     xslice: slice,
+    norm_profile: ObsNormProfile | None = None,
 ) -> None:
     """Render 4-row live forecast strip: Radar (dBZ), IR11 (°C), T2m (°C), MSLP + Wind10m."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+    prof = norm_profile or get_norm_profile(DEFAULT_NORM_VERSION)
     h_span = (yslice.stop or lsm.shape[0]) - (yslice.start or 0)
     pstep = 2 if h_span > 512 else 1
     ys = slice(yslice.start, yslice.stop, pstep)
@@ -171,7 +181,6 @@ def _plot_live_forecast(
     msl_m, msl_s = float(cerra_mean[msl_i, 0, 0]), float(cerra_std[msl_i, 0, 0])
     u10_m, u10_s = float(cerra_mean[u10_i, 0, 0]), float(cerra_std[u10_i, 0, 0])
     v10_m, v10_s = float(cerra_mean[v10_i, 0, 0]), float(cerra_std[v10_i, 0, 0])
-    ir_m, ir_s = float(SAT_MEAN[8]), float(SAT_STD[8])
 
     fig, axes = plt.subplots(4, len(show_steps), figsize=(3.9 * len(show_steps), 14.5), constrained_layout=True)
     if len(show_steps) == 1:
@@ -182,8 +191,8 @@ def _plot_live_forecast(
         t_cerra_valid = t0_utc + pd.Timedelta(hours=lead_h)
         t_obs_valid = t0_utc + pd.Timedelta(hours=lead_h + 2)
 
-        pr_dbz = (preds_grid[step, rad_i] * RADAR_SCALE)[ys, xs]
-        pr_ir = (preds_grid[step, ir11_i] * ir_s + ir_m)[ys, xs]
+        pr_dbz = prof.denormalize_radar(preds_grid[step, rad_i])[ys, xs]
+        pr_ir = prof.denormalize_sat(preds_grid[step, ir11_i], band_idx=8)[ys, xs]
         pr_t2m = (preds_grid[step, t2m_i] * t2m_s + t2m_m)[ys, xs]
         pr_msl = (preds_grid[step, msl_i] * msl_s + msl_m + 1013.25)[ys, xs]
         pr_u10 = (preds_grid[step, u10_i] * u10_s + u10_m)[ys, xs]
@@ -240,7 +249,9 @@ def main() -> None:
     p.add_argument("--solver", choices=["euler", "heun"], default="heun")
     p.add_argument("--ode-steps", type=int, default=11, help="ODE steps (11 Heun = 21 NFE)")
     p.add_argument("--t-power", type=float, default=1.0)
-    p.add_argument("--stride", type=int, default=0, help="Tile stride (0 = auto 3/4 of model img_size)")
+    p.add_argument("--stride", type=int, default=0, help="Tile stride (0 = auto non-mod-8 ~3/4 of model img_size)")
+    p.add_argument("--no-patch-dither", action="store_true", help="Disable mod-8 tile dithering (legacy fixed tile grid)")
+    p.add_argument("--final-step-shifts", type=int, choices=[1, 2, 4], default=2, help="Half-patch shift passes averaged on final ODE step")
     p.add_argument("--tile-batch-size", type=int, default=9)
     p.add_argument("--workers", type=int, default=12, help="Concurrent DWD download threads")
     p.add_argument("--seed", type=int, default=42)
@@ -310,8 +321,8 @@ def main() -> None:
         return
 
     import torch
-    from .flow import project_ar_feedback, sample_tiled_europe
-    from .model import RegionalFlashJiT3D, infer_metar_head_type
+    from .flow import default_tile_stride, project_ar_feedback, sample_tiled_europe
+    from .model import RegionalFlashJiT3D, infer_metar_head_type, infer_solar_2d_channels
 
     # 4. Load pretrained checkpoint
     ckpt_path = args.ckpt
@@ -325,12 +336,21 @@ def main() -> None:
     ema_sd = ckpt["ema"]
     lc_w = ema_sd.get("landcover_embed.soft_emb.0.weight")
     c_landcover = int(lc_w.shape[1]) if lc_w is not None else 0
+    c_solar_2d = infer_solar_2d_channels(ema_sd)
+    norm_version = str(c_args.get("norm_version", "v3"))
+    norm_profile = get_norm_profile(norm_version)
+    ingest_profile = get_norm_profile(DEFAULT_NORM_VERSION)
+    sat_norm, radar_norm, metar_norm = renormalize_obs_arrays(
+        sat_norm, sat_mask_ctx, radar_norm, radar_mask, metar_norm, metar_mask.astype(np.float32),
+        ingest_profile, norm_profile,
+    )
     tile_size = int(c_args.get("img_size", config.PATCH_SIZE))
-    stride = args.stride if args.stride > 0 else (3 * tile_size) // 4
+    patch_xy = int(c_args.get("patch_xy", 8))
+    stride = args.stride if args.stride > 0 else default_tile_stride(tile_size, patch_xy)
 
     model = RegionalFlashJiT3D(
         img_size=(tile_size, tile_size),
-        patch_size=(1, c_args.get("patch_xy", 8), c_args.get("patch_xy", 8)),
+        patch_size=(1, patch_xy, patch_xy),
         embed_dim=c_args.get("embed_dim", 1024),
         depth=c_args.get("depth", 12),
         num_heads=c_args.get("num_heads", 16),
@@ -338,12 +358,21 @@ def main() -> None:
         metar_head_type=infer_metar_head_type(ema_sd),
         metar_head_layers=c_args.get("metar_head_layers", 2),
         c_landcover=c_landcover,
+        c_solar_2d=c_solar_2d,
     ).to(device)
     model.load_state_dict(ema_sd)
     model.eval()
+    cerra_delta_scale = (
+        torch.from_numpy(load_cerra_delta_scale(args.data_dir)).to(device)
+        if norm_profile.tendency_norm else None
+    )
+    metar_delta_scale = (
+        torch.from_numpy(norm_profile.metar_residual_scale).to(device)
+        if norm_profile.tendency_norm else None
+    )
     log.info(
-        "Loaded model %s (tile=%d, stride=%d, solver=%s, steps=%d, device=%s)",
-        ckpt_path.name, tile_size, stride, args.solver, args.ode_steps, device,
+        "Loaded model %s (tile=%d, stride=%d, solar_2d=%d, norm=%s, solver=%s, steps=%d, device=%s)",
+        ckpt_path.name, tile_size, stride, c_solar_2d, norm_profile.version, args.solver, args.ode_steps, device,
     )
 
     # 5. Autoregressive full-Europe rollout
@@ -395,6 +424,10 @@ def main() -> None:
                 radar_mask_tgt_full=rm_tgt,
                 solver=args.solver,
                 t_power=args.t_power,
+                patch_dither=(not args.no_patch_dither),
+                final_step_shifts=args.final_step_shifts,
+                cerra_delta_scale=cerra_delta_scale,
+                metar_delta_scale=metar_delta_scale,
             )
 
         pred_g_f = pred_g.float()
@@ -404,7 +437,7 @@ def main() -> None:
 
         # After step 0, carry predicted satellite clouds under the Meteosat FOV mask
         sm_cur = sm_tgt
-        cur_g, cur_m = project_ar_feedback(pred_g_f, pred_m_f, sm_cur, rm_cur, cur_mm)
+        cur_g, cur_m = project_ar_feedback(pred_g_f, pred_m_f, sm_cur, rm_cur, cur_mm, norm_profile=norm_profile)
         log.info("Live rollout step %d/%d (+%02dh valid %s) done", step + 1, args.lead_steps, 3 * (step + 1), (t0_utc + pd.Timedelta(hours=3 * (step + 1))).strftime("%m-%d %H:%MZ"))
 
     if device.type == "cuda":
@@ -418,14 +451,14 @@ def main() -> None:
         args.out_dir / f"live_forecast_eu_{run_tag}.png",
         f"RegionalFlash LIVE ({args.solver} s={args.ode_steps}) — Pan-EU 1069x1069 (ICON {t0_utc.strftime('%Y-%m-%d %H:%MZ')} + Obs +2h)",
         t0_utc, preds_grid, cerra_mean, cerra_std, static_raw[1], static_norm[0],
-        show_steps, slice(0, config.GRID_NY), slice(0, config.GRID_NX),
+        show_steps, slice(0, config.GRID_NY), slice(0, config.GRID_NX), norm_profile=norm_profile,
     )
     # Western Europe / France zoom (centered around France/Alps/UK)
     _plot_live_forecast(
         args.out_dir / f"live_forecast_weu_{run_tag}.png",
         f"RegionalFlash LIVE ({args.solver} s={args.ode_steps}) — Western Europe Zoom (ICON {t0_utc.strftime('%Y-%m-%d %H:%MZ')} + Obs +2h)",
         t0_utc, preds_grid, cerra_mean, cerra_std, static_raw[1], static_norm[0],
-        show_steps, slice(320, 680), slice(310, 670),
+        show_steps, slice(320, 680), slice(310, 670), norm_profile=norm_profile,
     )
 
     # Save key physical forecast fields for downstream apps/verification
@@ -441,10 +474,10 @@ def main() -> None:
         z500_dam=(preds_grid[:, z500_i] * cerra_std[z500_i, 0, 0] + cerra_mean[z500_i, 0, 0]).astype(np.float16),
         u10_ms=(preds_grid[:, u10_i] * cerra_std[u10_i, 0, 0] + cerra_mean[u10_i, 0, 0]).astype(np.float16),
         v10_ms=(preds_grid[:, v10_i] * cerra_std[v10_i, 0, 0] + cerra_mean[v10_i, 0, 0]).astype(np.float16),
-        radar_dbz=(preds_grid[:, 68] * RADAR_SCALE).astype(np.float16),
-        ir11_c=(preds_grid[:, 57 + 8] * SAT_STD[8] + SAT_MEAN[8]).astype(np.float16),
-        metar_t2m_c=(preds_metar[:, 0] * METAR_STD[0] + METAR_MEAN[0]).astype(np.float16),
-        meta_json=json.dumps({**ingest_summary, "rollout_sec": round(roll_sec, 2), "solver": args.solver, "ode_steps": args.ode_steps}),
+        radar_dbz=norm_profile.denormalize_radar(preds_grid[:, 68]).astype(np.float16),
+        ir11_c=norm_profile.denormalize_sat(preds_grid[:, 57 + 8], band_idx=8).astype(np.float16),
+        metar_t2m_c=norm_profile.denormalize_metar(preds_metar[:, 0], ch_idx=0).astype(np.float16),
+        meta_json=json.dumps({**ingest_summary, "rollout_sec": round(roll_sec, 2), "solver": args.solver, "ode_steps": args.ode_steps, "norm_version": norm_profile.version}),
     )
     log.info("Saved forecast fields -> %s", args.out_dir / f"live_forecast_{run_tag}.npz")
 

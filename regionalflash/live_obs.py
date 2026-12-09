@@ -37,7 +37,7 @@ from scipy.spatial import cKDTree
 import zarr
 
 from . import config
-from .dataset import METAR_MEAN, METAR_STD, RADAR_SCALE, SAT_MEAN, SAT_STD
+from .dataset import DEFAULT_NORM_VERSION, get_norm_profile
 from .metar import IEM_ASOS_URL, IEM_FIELDS, _latlon_to_xyz, _parse_iem_text
 
 log = logging.getLogger("regionalflash.live_obs")
@@ -167,6 +167,7 @@ def fetch_live_opera_radar(
     static_zarr: Path,
     cache_dir: Path,
     session: requests.Session | None = None,
+    norm_version: str = DEFAULT_NORM_VERSION,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict]:
     """Fetch live OPERA European radar at `ts_sensor_utc` and project to CERRA `(1, 1069, 1069)`.
 
@@ -205,7 +206,8 @@ def fetch_live_opera_radar(
 
     radar_phys = dbz_5km[None, :, :]
     radar_mask = mask_5km[None, :, :]
-    radar_norm = np.where(radar_mask > 0.5, np.clip(radar_phys / RADAR_SCALE, 0.0, 4.0), 0.0).astype(np.float32)
+    norm_prof = get_norm_profile(norm_version)
+    radar_norm = norm_prof.normalize_radar(radar_phys, radar_mask)
 
     valid_bool = mask_5km > 0.5
     echo_bool = valid_bool & (dbz_5km >= 5.0)
@@ -244,6 +246,7 @@ def fetch_live_metar(
     session: requests.Session | None = None,
     window_before_min: int = 35,
     window_after_min: int = 10,
+    norm_version: str = DEFAULT_NORM_VERSION,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
     """Fetch live European METAR reports near `ts_sensor_utc` and rasterize to `(6, 1069, 1069)`.
 
@@ -316,7 +319,8 @@ def fetch_live_metar(
         axis=-1,
     )  # (N_st, 6)
     fin = np.isfinite(vals)
-    v_norm = np.where(fin, np.clip((vals - METAR_MEAN) / METAR_STD, -6.0, 10.0), 0.0).astype(np.float32)
+    norm_prof = get_norm_profile(norm_version)
+    v_norm = norm_prof.normalize_metar(vals)
 
     for c in range(6):
         mc = fin[:, c]
@@ -369,6 +373,7 @@ def _try_fetch_satweave(
     ts_sensor_utc: pd.Timestamp,
     static_zarr: Path,
     session: requests.Session,
+    norm_version: str = DEFAULT_NORM_VERSION,
 ) -> tuple[np.ndarray, np.ndarray, dict] | None:
     """Fetch exact 11-band SatWeave frame from `gs://satweave_1/zarr/2026_to_present/` (or 2016_to_2025)."""
     t0 = time.time()
@@ -434,8 +439,8 @@ def _try_fetch_satweave(
             warped = _warp_band(clean, coords, order=1)
             sat_phys[bi] = np.where(valid_5km, np.clip(warped, -120.0, 80.0), 0.0)
 
-    sat_norm = (sat_phys - SAT_MEAN[:, None, None]) / SAT_STD[:, None, None]
-    sat_norm = np.where(sat_mask > 0.5, np.clip(sat_norm, -5.0, 5.0), 0.0).astype(np.float32)
+    norm_prof = get_norm_profile(norm_version)
+    sat_norm = norm_prof.normalize_sat(sat_phys, sat_mask)
 
     ir11_c = sat_phys[8][valid_5km]
     meta = {
@@ -463,6 +468,7 @@ def fetch_live_satellite(
     eumetsat_key: str | None = None,
     eumetsat_secret: str | None = None,
     session: requests.Session | None = None,
+    norm_version: str = DEFAULT_NORM_VERSION,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict]:
     """Fetch live 11-band satellite directly from Google SatWeave (`gs://satweave_1/zarr/2026_to_present/`).
 
@@ -474,7 +480,7 @@ def fetch_live_satellite(
     t0 = time.time()
     sess = session or _make_session()
 
-    sw = _try_fetch_satweave(ts_sensor_utc, static_zarr, sess)
+    sw = _try_fetch_satweave(ts_sensor_utc, static_zarr, sess, norm_version=norm_version)
     if sw is not None:
         sat_norm, sat_mask, meta = sw
         return sat_norm, sat_mask, sat_mask, meta
@@ -568,8 +574,8 @@ def fetch_live_satellite(
             arr = np.where(np.isfinite(arr) & (valid_mask[0] > 0.5), arr - 273.15, 0.0)
         sat_phys[bi] = arr
 
-    sat_norm = (sat_phys - SAT_MEAN[:, None, None]) / SAT_STD[:, None, None]
-    sat_norm = np.where(valid_mask > 0.5, np.clip(sat_norm, -5.0, 5.0), 0.0).astype(np.float32)
+    norm_prof = get_norm_profile(norm_version)
+    sat_norm = norm_prof.normalize_sat(sat_phys, valid_mask)
 
     meta = {
         "source": "eumetsat_hrseviri",

@@ -35,7 +35,13 @@ from torch.utils.checkpoint import checkpoint
 from torch.utils.data import DataLoader
 
 from . import config
-from .dataset import METAR_STD, RegionalFlashSequenceDataset, seed_worker
+from .dataset import (
+    ObsNormProfile,
+    RegionalFlashSequenceDataset,
+    get_norm_profile,
+    load_cerra_delta_scale,
+    seed_worker,
+)
 from .flow import (
     C_CERRA,
     C_GRID,
@@ -43,11 +49,14 @@ from .flow import (
     C_SAT,
     _build_grid_residual_mask,
     _build_metar_residual_mask,
+    _expand_grid_delta_scale,
+    _expand_metar_delta_scale,
     project_ar_feedback,
     sample_next_step,
     trainer_step,
 )
-from .model import RegionalFlashJiT3D, infer_metar_head_type
+from .model import RegionalFlashJiT3D, infer_metar_head_type, infer_solar_2d_channels
+from .solar import N_SOLAR_2D_CHANNELS
 from .train import build_cerra_channel_weights, update_ema
 
 log = logging.getLogger(__name__)
@@ -64,8 +73,15 @@ def _strata_det_step(
     radar_loss_weight: float = 0.25,
     metar_loss_weight: float = 1.0,
     metar_count_denom: float = 8.0,
+    cerra_delta_scale: torch.Tensor | None = None,
+    metar_delta_scale: torch.Tensor | None = None,
+    norm_profile: ObsNormProfile | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Exact STRATA-style differentiable K-step rollout with Huber loss on the final frame."""
+    prof = norm_profile or get_norm_profile("v3")
+    sat_lo, sat_hi = prof.sat_clip
+    rad_lo, rad_hi = prof.radar_clip
+    met_lo, met_hi = prof.metar_clip
     grid_seq = batch["grid_seq"].to(device, non_blocking=True)             # (B, L, 69, H, W)
     metar_seq = batch["metar_seq"].to(device, non_blocking=True)           # (B, L, 6, H, W)
     sat_m_seq = batch["sat_mask_seq"].to(device, non_blocking=True)        # (B, L, 1, H, W)
@@ -73,11 +89,14 @@ def _strata_det_step(
     met_m_seq = batch["metar_mask_seq"].to(device, non_blocking=True)      # (B, L, 6, H, W)
     static = batch["static"].to(device, non_blocking=True)                 # (B, 6, H, W)
     landcover = batch["landcover"].to(device, non_blocking=True) if "landcover" in batch else None
+    solar_2d_seq = batch["solar_2d_seq"].to(device, non_blocking=True) if "solar_2d_seq" in batch else None
     g_cond_seq = batch["global_cond_seq"].to(device, non_blocking=True)    # (B, K_max, 14)
 
     B, _, _, H, W = grid_seq.shape
     g_rmask = _build_grid_residual_mask(device)
     m_rmask = _build_metar_residual_mask(device)
+    g_scale = _expand_grid_delta_scale(cerra_delta_scale, device, grid_seq.dtype, unbatched=False)
+    m_scale = _expand_metar_delta_scale(metar_delta_scale, device, metar_seq.dtype, unbatched=False)
 
     cur_g = grid_seq[:, 0]
     cur_m = metar_seq[:, 0]
@@ -88,31 +107,34 @@ def _strata_det_step(
     zeros_m = torch.zeros_like(cur_m)
     t_one = torch.ones((B, 1), device=device, dtype=g_cond_seq.dtype)
 
-    def _one_step(g_in, m_in, sm_c, sm_t, rm_c, rm_t, gc_base):
+    def _one_step(g_in, m_in, sm_c, sm_t, rm_c, rm_t, gc_base, sol_s):
         f0 = torch.cat([g_in, m_in, sm_c, rm_c, met_any0, static], dim=1)
         f1 = torch.cat([zeros_g, zeros_m, sm_t, rm_t, met_any0, static], dim=1)
         x_in = torch.stack([f0, f1], dim=2)
         gc = torch.cat([gc_base, t_one], dim=1)
-        x0_g, x0_m = model(x_in, gc, m_in, zeros_m, met_any0, static, landcover=landcover)
-        pg = torch.where(g_rmask, x0_g + g_in, x0_g)
-        pm = torch.where(m_rmask & met_m0, x0_m + m_in, x0_m)
+        x0_g, x0_m = model(x_in, gc, m_in, zeros_m, met_any0, static, landcover=landcover, solar_2d=sol_s)
+        g_step = x0_g * g_scale if g_scale is not None else x0_g
+        m_step = x0_m * m_scale if m_scale is not None else x0_m
+        pg = torch.where(g_rmask, g_step + g_in, x0_g)
+        pm = torch.where(m_rmask & met_m0, m_step + m_in, x0_m)
         return pg, pm
 
     for s in range(k_steps):
         sm_c, sm_t = sat_m_seq[:, s], sat_m_seq[:, s + 1]
         rm_c, rm_t = rad_m_seq[:, s], rad_m_seq[:, s + 1]
         gc_base = g_cond_seq[:, s]
+        sol_s = solar_2d_seq[:, s] if solar_2d_seq is not None else None
         if s < k_steps - 1:
-            pg, pm = checkpoint(_one_step, cur_g, cur_m, sm_c, sm_t, rm_c, rm_t, gc_base, use_reentrant=False)
+            pg, pm = checkpoint(_one_step, cur_g, cur_m, sm_c, sm_t, rm_c, rm_t, gc_base, sol_s, use_reentrant=False)
             # Differentiable on-manifold clamping & masking for intermediate AR steps
             cur_g = torch.cat([
                 pg[:, :C_CERRA].clamp(-8.0, 8.0),
-                torch.where(sm_t > 0.5, pg[:, C_CERRA : C_CERRA + C_SAT].clamp(-5.0, 5.0), torch.zeros_like(pg[:, C_CERRA : C_CERRA + C_SAT])),
-                torch.where(rm_t > 0.5, pg[:, C_CERRA + C_SAT :].clamp(0.0, 4.0), torch.zeros_like(pg[:, C_CERRA + C_SAT :])),
+                torch.where(sm_t > 0.5, pg[:, C_CERRA : C_CERRA + C_SAT].clamp(sat_lo, sat_hi), torch.zeros_like(pg[:, C_CERRA : C_CERRA + C_SAT])),
+                torch.where(rm_t > 0.5, pg[:, C_CERRA + C_SAT :].clamp(rad_lo, rad_hi), torch.zeros_like(pg[:, C_CERRA + C_SAT :])),
             ], dim=1)
-            cur_m = torch.where(met_m0, pm.clamp(-6.0, 10.0), torch.zeros_like(pm))
+            cur_m = torch.where(met_m0, pm.clamp(met_lo, met_hi), torch.zeros_like(pm))
         else:
-            pred_g, pred_m = _one_step(cur_g, cur_m, sm_c, sm_t, rm_c, rm_t, gc_base)
+            pred_g, pred_m = _one_step(cur_g, cur_m, sm_c, sm_t, rm_c, rm_t, gc_base, sol_s)
 
     # STRATA channel-normalized Huber loss (delta=1.0) on FINAL step k_steps
     gt_g = grid_seq[:, k_steps]
@@ -163,6 +185,9 @@ def _flow_rollout_step(
     metar_drop_frac: float,
     noise_rho: float,
     step_seed: int,
+    cerra_delta_scale: torch.Tensor | None = None,
+    metar_delta_scale: torch.Tensor | None = None,
+    norm_profile: ObsNormProfile | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Rollout-Conditioned Rectified Flow: roll K-1 steps (no_grad), then flow-match step K."""
     grid_seq = batch["grid_seq"].to(device, non_blocking=True)
@@ -172,6 +197,7 @@ def _flow_rollout_step(
     met_m_seq = batch["metar_mask_seq"].to(device, non_blocking=True)
     static = batch["static"].to(device, non_blocking=True)
     landcover = batch["landcover"].to(device, non_blocking=True) if "landcover" in batch else None
+    solar_2d_seq = batch["solar_2d_seq"].to(device, non_blocking=True) if "solar_2d_seq" in batch else None
     g_cond_seq = batch["global_cond_seq"].to(device, non_blocking=True)
 
     cur_g = grid_seq[:, 0]
@@ -200,8 +226,13 @@ def _flow_rollout_step(
                     noise_rho=noise_rho,
                     seed=step_seed + s,
                     landcover=landcover,
+                    solar_2d=(solar_2d_seq[:, s] if solar_2d_seq is not None else None),
+                    cerra_delta_scale=cerra_delta_scale,
+                    metar_delta_scale=metar_delta_scale,
                 )
-                cur_g, cur_m = project_ar_feedback(pg, pm, sat_m_seq[:, s + 1], rad_m_seq[:, s + 1], cur_mm)
+                cur_g, cur_m = project_ar_feedback(
+                    pg, pm, sat_m_seq[:, s + 1], rad_m_seq[:, s + 1], cur_mm, norm_profile=norm_profile,
+                )
         if was_training:
             rollout_model.train()
 
@@ -222,6 +253,8 @@ def _flow_rollout_step(
     }
     if landcover is not None:
         step_batch["landcover"] = landcover
+    if solar_2d_seq is not None:
+        step_batch["solar_2d"] = solar_2d_seq[:, k_steps - 1]
 
     return trainer_step(
         train_model,
@@ -231,6 +264,8 @@ def _flow_rollout_step(
         use_residual=True,
         metar_drop_frac=(metar_drop_frac if k_steps == 1 else 0.0),
         noise_rho=noise_rho,
+        cerra_delta_scale=cerra_delta_scale,
+        metar_delta_scale=metar_delta_scale,
     )
 
 
@@ -243,6 +278,9 @@ def _diff_flow_step(
     cerra_ch_weights: torch.Tensor | None,
     metar_drop_frac: float,
     noise_rho: float,
+    cerra_delta_scale: torch.Tensor | None = None,
+    metar_delta_scale: torch.Tensor | None = None,
+    norm_profile: ObsNormProfile | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Differentiable Rollout Flow Matching (DRFM) with random intermediate flow time t_1 ~ U(t_min, 1.0):
       - For k_steps == 1: standard clean 1-step Rectified Flow anchor.
@@ -252,6 +290,10 @@ def _diff_flow_step(
         then computes full Rectified Flow x-prediction loss at random t in (0, 1) on step K WITH
         gradients flowing back through pred_{K-1} into steps 1..K-1!
     """
+    prof = norm_profile or get_norm_profile("v3")
+    sat_lo, sat_hi = prof.sat_clip
+    rad_lo, rad_hi = prof.radar_clip
+    met_lo, met_hi = prof.metar_clip
     grid_seq = batch["grid_seq"].to(device, non_blocking=True)
     metar_seq = batch["metar_seq"].to(device, non_blocking=True)
     sat_m_seq = batch["sat_mask_seq"].to(device, non_blocking=True)
@@ -259,11 +301,14 @@ def _diff_flow_step(
     met_m_seq = batch["metar_mask_seq"].to(device, non_blocking=True)
     static = batch["static"].to(device, non_blocking=True)
     landcover = batch["landcover"].to(device, non_blocking=True) if "landcover" in batch else None
+    solar_2d_seq = batch["solar_2d_seq"].to(device, non_blocking=True) if "solar_2d_seq" in batch else None
     g_cond_seq = batch["global_cond_seq"].to(device, non_blocking=True)
 
     B = grid_seq.shape[0]
     g_rmask = _build_grid_residual_mask(device)
     m_rmask = _build_metar_residual_mask(device)
+    g_scale = _expand_grid_delta_scale(cerra_delta_scale, device, grid_seq.dtype, unbatched=False)
+    m_scale = _expand_metar_delta_scale(metar_delta_scale, device, metar_seq.dtype, unbatched=False)
 
     cur_g = grid_seq[:, 0]
     cur_m = metar_seq[:, 0]
@@ -271,20 +316,23 @@ def _diff_flow_step(
     met_m0 = cur_mm.bool()
     met_any0 = met_m0.any(dim=1, keepdim=True).float()
 
-    def _diff_randt_step(g_in, m_in, sm_c, sm_t, rm_c, rm_t, gc_base, xt_g, xt_m, t_vec):
+    def _diff_randt_step(g_in, m_in, sm_c, sm_t, rm_c, rm_t, gc_base, xt_g, xt_m, t_vec, sol_s):
         f0 = torch.cat([g_in, m_in, sm_c, rm_c, met_any0, static], dim=1)
         f1 = torch.cat([xt_g, xt_m, sm_t, rm_t, met_any0, static], dim=1)
         x_in = torch.stack([f0, f1], dim=2)
         gc = torch.cat([gc_base, t_vec], dim=1)
-        x0_g, x0_m = model(x_in, gc, m_in, xt_m, met_any0, static, landcover=landcover)
-        pg = torch.where(g_rmask, x0_g + g_in, x0_g)
-        pm = torch.where(m_rmask & met_m0, x0_m + m_in, x0_m)
+        x0_g, x0_m = model(x_in, gc, m_in, xt_m, met_any0, static, landcover=landcover, solar_2d=sol_s)
+        g_step = x0_g * g_scale if g_scale is not None else x0_g
+        m_step = x0_m * m_scale if m_scale is not None else x0_m
+        pg = torch.where(g_rmask, g_step + g_in, x0_g)
+        pm = torch.where(m_rmask & met_m0, m_step + m_in, x0_m)
         return pg, pm
 
     for s in range(k_steps - 1):
         sm_c, sm_t = sat_m_seq[:, s], sat_m_seq[:, s + 1]
         rm_c, rm_t = rad_m_seq[:, s], rad_m_seq[:, s + 1]
         gc_base = g_cond_seq[:, s]
+        sol_s = solar_2d_seq[:, s] if solar_2d_seq is not None else None
 
         # Sample random intermediate flow time t_1 ~ Uniform(diff_t_min, 1.0) per sample
         t_1 = diff_t_min + (1.0 - diff_t_min) * torch.rand((B, 1), device=device, dtype=gc_base.dtype)
@@ -293,9 +341,15 @@ def _diff_flow_step(
         # Build noisy state xt at flow time t_1 around the ground-truth next frame (detached target)
         gt_g_next = grid_seq[:, s + 1]
         gt_m_next = metar_seq[:, s + 1]
-        x0_g_ref = torch.where(g_rmask, gt_g_next - cur_g.detach(), gt_g_next)
+        g_diff_ref = gt_g_next - cur_g.detach()
+        if g_scale is not None:
+            g_diff_ref = g_diff_ref / g_scale
+        x0_g_ref = torch.where(g_rmask, g_diff_ref, gt_g_next)
         both_m = met_m0 & met_m_seq[:, s + 1].bool()
-        x0_m_ref = torch.where(m_rmask & both_m, gt_m_next - cur_m.detach(), gt_m_next)
+        m_diff_ref = gt_m_next - cur_m.detach()
+        if m_scale is not None:
+            m_diff_ref = m_diff_ref / m_scale
+        x0_m_ref = torch.where(m_rmask & both_m, m_diff_ref, gt_m_next)
         # Keep non-station METAR x0_ref at 0 so xt_m matches the exact t*eps training marginal
         x0_m_ref = torch.where(met_m_seq[:, s + 1].bool(), x0_m_ref, torch.zeros_like(x0_m_ref))
 
@@ -303,16 +357,16 @@ def _diff_flow_step(
         xt_m = (1.0 - t_4d) * x0_m_ref + t_4d * torch.randn_like(x0_m_ref)
 
         pg, pm = checkpoint(
-            _diff_randt_step, cur_g, cur_m, sm_c, sm_t, rm_c, rm_t, gc_base, xt_g, xt_m, t_1,
+            _diff_randt_step, cur_g, cur_m, sm_c, sm_t, rm_c, rm_t, gc_base, xt_g, xt_m, t_1, sol_s,
             use_reentrant=False,
         )
         # Differentiable on-manifold AR feedback
         cur_g = torch.cat([
             pg[:, :C_CERRA].clamp(-8.0, 8.0),
-            torch.where(sm_t > 0.5, pg[:, C_CERRA : C_CERRA + C_SAT].clamp(-5.0, 5.0), torch.zeros_like(pg[:, C_CERRA : C_CERRA + C_SAT])),
-            torch.where(rm_t > 0.5, pg[:, C_CERRA + C_SAT :].clamp(0.0, 4.0), torch.zeros_like(pg[:, C_CERRA + C_SAT :])),
+            torch.where(sm_t > 0.5, pg[:, C_CERRA : C_CERRA + C_SAT].clamp(sat_lo, sat_hi), torch.zeros_like(pg[:, C_CERRA : C_CERRA + C_SAT])),
+            torch.where(rm_t > 0.5, pg[:, C_CERRA + C_SAT :].clamp(rad_lo, rad_hi), torch.zeros_like(pg[:, C_CERRA + C_SAT :])),
         ], dim=1)
-        cur_m = torch.where(met_m0, pm.clamp(-6.0, 10.0), torch.zeros_like(pm))
+        cur_m = torch.where(met_m0, pm.clamp(met_lo, met_hi), torch.zeros_like(pm))
 
     # Step K: full Rectified Flow x-prediction at random t in (0, 1) with gradients into cur_g/cur_m!
     step_batch = {
@@ -331,6 +385,8 @@ def _diff_flow_step(
     }
     if landcover is not None:
         step_batch["landcover"] = landcover
+    if solar_2d_seq is not None:
+        step_batch["solar_2d"] = solar_2d_seq[:, k_steps - 1]
 
     return trainer_step(
         model,
@@ -340,6 +396,8 @@ def _diff_flow_step(
         use_residual=True,
         metar_drop_frac=(metar_drop_frac if k_steps == 1 else 0.0),
         noise_rho=noise_rho,
+        cerra_delta_scale=cerra_delta_scale,
+        metar_delta_scale=metar_delta_scale,
     )
 
 
@@ -353,13 +411,19 @@ def evaluate_ar(
     sample_steps: int = 12,
     max_batches: int = 6,
     ar_mode: str = "flow_rollout",
+    cerra_delta_scale: torch.Tensor | None = None,
+    metar_delta_scale: torch.Tensor | None = None,
+    norm_profile: ObsNormProfile | None = None,
 ) -> dict[str, float]:
     """Run true multi-step (+3h .. +3*max_steps h) AR rollouts on val and measure physical T2m MAE."""
     model.eval()
+    prof = norm_profile or get_norm_profile("v3")
     cerra_t2m_idx = config.DYN_CHANNELS.index("t2m")
-    metar_t2m_std = float(METAR_STD[0])
+    metar_t2m_std = float(prof.metar_std[0])
     g_rmask = _build_grid_residual_mask(device)
     m_rmask = _build_metar_residual_mask(device)
+    g_scale = _expand_grid_delta_scale(cerra_delta_scale, device, torch.float32, unbatched=False)
+    m_scale = _expand_metar_delta_scale(metar_delta_scale, device, torch.float32, unbatched=False)
 
     c_err = [0.0] * max_steps
     c_cnt = [0] * max_steps
@@ -376,6 +440,7 @@ def evaluate_ar(
         met_m_seq = batch["metar_mask_seq"].to(device)
         static = batch["static"].to(device)
         landcover = batch["landcover"].to(device) if "landcover" in batch else None
+        solar_2d_seq = batch["solar_2d_seq"].to(device) if "solar_2d_seq" in batch else None
         g_cond_seq = batch["global_cond_seq"].to(device)
 
         cur_g = grid_seq[:, 0]
@@ -387,15 +452,18 @@ def evaluate_ar(
         t_one = torch.ones((cur_g.shape[0], 1), device=device, dtype=g_cond_seq.dtype)
 
         for s in range(max_steps):
+            sol_s = solar_2d_seq[:, s] if solar_2d_seq is not None else None
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
                 if ar_mode == "strata_det":
                     f0 = torch.cat([cur_g, cur_m, sat_m_seq[:, s], rad_m_seq[:, s], met_any0, static], dim=1)
                     f1 = torch.cat([zeros_g, zeros_m, sat_m_seq[:, s + 1], rad_m_seq[:, s + 1], met_any0, static], dim=1)
                     x_in = torch.stack([f0, f1], dim=2)
                     gc = torch.cat([g_cond_seq[:, s], t_one], dim=1)
-                    x0_g, x0_m = model(x_in, gc, cur_m, zeros_m, met_any0, static, landcover=landcover)
-                    pg = torch.where(g_rmask, x0_g + cur_g, x0_g)
-                    pm = torch.where(m_rmask & cur_mm.bool(), x0_m + cur_m, x0_m)
+                    x0_g, x0_m = model(x_in, gc, cur_m, zeros_m, met_any0, static, landcover=landcover, solar_2d=sol_s)
+                    g_step = x0_g * g_scale.to(x0_g.dtype) if g_scale is not None else x0_g
+                    m_step = x0_m * m_scale.to(x0_m.dtype) if m_scale is not None else x0_m
+                    pg = torch.where(g_rmask, g_step + cur_g, x0_g)
+                    pm = torch.where(m_rmask & cur_mm.bool(), m_step + cur_m, x0_m)
                 else:
                     pg, pm = sample_next_step(
                         model,
@@ -412,6 +480,9 @@ def evaluate_ar(
                         use_residual=True,
                         seed=200 + bi * 10 + s,
                         landcover=landcover,
+                        solar_2d=sol_s,
+                        cerra_delta_scale=cerra_delta_scale,
+                        metar_delta_scale=metar_delta_scale,
                     )
             gt_t2m = grid_seq[:, s + 1, cerra_t2m_idx]
             c_err[s] += float((pg[:, cerra_t2m_idx] - gt_t2m).abs().sum().item()) * t2m_std
@@ -422,7 +493,9 @@ def evaluate_ar(
                 m_err[s] += float((pm[:, 0][mm] - metar_seq[:, s + 1, 0][mm]).abs().sum().item()) * metar_t2m_std
                 m_cnt[s] += int(mm.sum().item())
 
-            cur_g, cur_m = project_ar_feedback(pg.float(), pm.float(), sat_m_seq[:, s + 1], rad_m_seq[:, s + 1], cur_mm)
+            cur_g, cur_m = project_ar_feedback(
+                pg.float(), pm.float(), sat_m_seq[:, s + 1], rad_m_seq[:, s + 1], cur_mm, norm_profile=prof,
+            )
 
     out: dict[str, float] = {}
     for s in range(max_steps):
@@ -460,6 +533,7 @@ def main() -> None:
     p.add_argument("--noise-rho", type=float, default=0.0)
     p.add_argument("--num-workers", type=int, default=8)
     p.add_argument("--prefetch-factor", type=int, default=1)
+    p.add_argument("--add-solar-2d", action="store_true", help="Attach zero-initialized Solar2DEmbed when warm-starting from a pre-v4 checkpoint")
     p.add_argument("--compile", action="store_true")
     args = p.parse_args()
 
@@ -472,15 +546,32 @@ def main() -> None:
     ema_sd = ckpt["ema"]
     lc_w = ema_sd.get("landcover_embed.soft_emb.0.weight")
     c_landcover = int(lc_w.shape[1]) if lc_w is not None else 0
+    ckpt_solar_2d = infer_solar_2d_channels(ema_sd)
+    c_solar_2d = ckpt_solar_2d if ckpt_solar_2d > 0 else (N_SOLAR_2D_CHANNELS if args.add_solar_2d else 0)
+    norm_version = str(c_args.get("norm_version", "v3"))
+    norm_profile = get_norm_profile(norm_version)
 
     train_ds = RegionalFlashSequenceDataset(
-        args.data_dir, split="train", max_steps=args.max_steps, random_crop=True, samples_per_epoch=args.train_samples_per_epoch
+        args.data_dir,
+        split="train",
+        max_steps=args.max_steps,
+        random_crop=True,
+        samples_per_epoch=args.train_samples_per_epoch,
+        norm_version=norm_version,
     )
     val_ds = RegionalFlashSequenceDataset(
-        args.data_dir, split="val", max_steps=args.max_steps, random_crop=True, samples_per_epoch=args.val_samples, seed=123
+        args.data_dir,
+        split="val",
+        max_steps=args.max_steps,
+        random_crop=True,
+        samples_per_epoch=args.val_samples,
+        seed=123,
+        norm_version=norm_version,
     )
-    log.info("Loaded AR Sequence dataset (max_steps=%d): %d train anchors, %d val anchors",
-             args.max_steps, len(train_ds.anchors), len(val_ds.anchors))
+    log.info(
+        "Loaded AR Sequence dataset (max_steps=%d, norm=%s, tendency_norm=%s): %d train anchors, %d val anchors",
+        args.max_steps, norm_profile.version, norm_profile.tendency_norm, len(train_ds.anchors), len(val_ds.anchors),
+    )
 
     train_loader = DataLoader(
         train_ds,
@@ -514,16 +605,29 @@ def main() -> None:
         metar_head_type=infer_metar_head_type(ema_sd),
         metar_head_layers=c_args.get("metar_head_layers", 2),
         c_landcover=c_landcover,
+        c_solar_2d=c_solar_2d,
     ).to(device)
-    model.load_state_dict(ema_sd, strict=True)
+    strict_load = (ckpt_solar_2d == c_solar_2d)
+    miss, unexp = model.load_state_dict(ema_sd, strict=strict_load)
     ema_model = copy.deepcopy(model).eval()
     for p_ema in ema_model.parameters():
         p_ema.requires_grad_(False)
-    log.info("Loaded pretrained EMA weights from %s (landcover=%d, ar_mode=%s)", args.init_from, c_landcover, args.ar_mode)
+    log.info(
+        "Loaded pretrained EMA weights from %s (landcover=%d, solar_2d=%d, ar_mode=%s, missing=%s, unexpected=%s)",
+        args.init_from, c_landcover, c_solar_2d, args.ar_mode, miss, unexp,
+    )
 
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay, betas=(0.9, 0.95))
     train_model = torch.compile(model) if args.compile else model
-    cerra_ch_weights = build_cerra_channel_weights(args.data_dir, device)
+    cerra_ch_weights = build_cerra_channel_weights(args.data_dir, device, tendency_norm=norm_profile.tendency_norm)
+    cerra_delta_scale = (
+        torch.from_numpy(load_cerra_delta_scale(args.data_dir)).to(device)
+        if norm_profile.tendency_norm else None
+    )
+    metar_delta_scale = (
+        torch.from_numpy(norm_profile.metar_residual_scale).to(device)
+        if norm_profile.tendency_norm else None
+    )
     t2m_std = float(train_ds.cerra_std[config.DYN_CHANNELS.index("t2m"), 0, 0])
 
     total_steps = args.epochs * len(train_loader)
@@ -532,7 +636,11 @@ def main() -> None:
     best_ar_score = float("inf")
 
     # Baseline 4-step AR evaluation before fine-tuning!
-    base_val = evaluate_ar(ema_model, val_loader, device, args.max_steps, t2m_std, ar_mode=args.ar_mode)
+    base_val = evaluate_ar(
+        ema_model, val_loader, device, args.max_steps, t2m_std,
+        ar_mode=args.ar_mode, cerra_delta_scale=cerra_delta_scale,
+        metar_delta_scale=metar_delta_scale, norm_profile=norm_profile,
+    )
     log.info(
         "BASELINE (Ep 00) AR VAL (%s) | CERRA T2m: 3h=%.2f°C 6h=%.2f°C 9h=%.2f°C 12h=%.2f°C | "
         "METAR T2m: 3h=%.2f°C 6h=%.2f°C 9h=%.2f°C 12h=%.2f°C",
@@ -543,7 +651,11 @@ def main() -> None:
         base_val.get("metar_t2m_9h", float("nan")), base_val.get("metar_t2m_12h", float("nan")),
     )
     if args.ar_mode == "joint_strata_flow":
-        base_det = evaluate_ar(ema_model, val_loader, device, args.max_steps, t2m_std, ar_mode="strata_det")
+        base_det = evaluate_ar(
+            ema_model, val_loader, device, args.max_steps, t2m_std,
+            ar_mode="strata_det", cerra_delta_scale=cerra_delta_scale,
+            metar_delta_scale=metar_delta_scale, norm_profile=norm_profile,
+        )
         log.info(
             "BASELINE (Ep 00) AR VAL (det)   | CERRA T2m: 3h=%.2f°C 6h=%.2f°C 9h=%.2f°C 12h=%.2f°C | "
             "METAR T2m: 3h=%.2f°C 6h=%.2f°C 9h=%.2f°C 12h=%.2f°C",
@@ -601,6 +713,8 @@ def main() -> None:
                 }
                 if "landcover" in batch:
                     clean_batch["landcover"] = batch["landcover"]
+                if "solar_2d_seq" in batch:
+                    clean_batch["solar_2d"] = batch["solar_2d_seq"][:, 0]
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
                     loss_flow, m_flow = trainer_step(
                         train_model,
@@ -610,6 +724,8 @@ def main() -> None:
                         use_residual=True,
                         metar_drop_frac=args.metar_drop_frac,
                         noise_rho=args.noise_rho,
+                        cerra_delta_scale=cerra_delta_scale,
+                        metar_delta_scale=metar_delta_scale,
                     )
                 loss_flow.backward()
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
@@ -623,6 +739,9 @@ def main() -> None:
                         sat_loss_weight=0.0,
                         radar_loss_weight=0.0,
                         metar_loss_weight=1.0,
+                        cerra_delta_scale=cerra_delta_scale,
+                        metar_delta_scale=metar_delta_scale,
+                        norm_profile=norm_profile,
                     )
                 (args.strata_weight * loss_ar).backward()
                 metrics = {
@@ -646,6 +765,9 @@ def main() -> None:
                             metar_drop_frac=args.metar_drop_frac,
                             noise_rho=args.noise_rho,
                             step_seed=global_step * 17,
+                            cerra_delta_scale=cerra_delta_scale,
+                            metar_delta_scale=metar_delta_scale,
+                            norm_profile=norm_profile,
                         )
                     elif args.ar_mode == "diff_flow":
                         loss, metrics = _diff_flow_step(
@@ -657,6 +779,9 @@ def main() -> None:
                             cerra_ch_weights=cerra_ch_weights,
                             metar_drop_frac=args.metar_drop_frac,
                             noise_rho=args.noise_rho,
+                            cerra_delta_scale=cerra_delta_scale,
+                            metar_delta_scale=metar_delta_scale,
+                            norm_profile=norm_profile,
                         )
                     else:
                         loss, metrics = _strata_det_step(
@@ -666,6 +791,9 @@ def main() -> None:
                             k_steps=k_steps,
                             cerra_ch_weights=cerra_ch_weights,
                             huber_delta=args.huber_delta,
+                            cerra_delta_scale=cerra_delta_scale,
+                            metar_delta_scale=metar_delta_scale,
+                            norm_profile=norm_profile,
                         )
                 loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -684,7 +812,11 @@ def main() -> None:
                     avg["loss"], avg["loss_cerra"], avg["loss_sat"], avg["loss_radar"], avg["loss_metar"],
                 )
 
-        val_ar = evaluate_ar(ema_model, val_loader, device, args.max_steps, t2m_std, ar_mode=args.ar_mode)
+        val_ar = evaluate_ar(
+            ema_model, val_loader, device, args.max_steps, t2m_std,
+            ar_mode=args.ar_mode, cerra_delta_scale=cerra_delta_scale,
+            metar_delta_scale=metar_delta_scale, norm_profile=norm_profile,
+        )
         lead_max = 3 * args.max_steps
         ar_score = val_ar[f"cerra_t2m_{lead_max}h"] + 0.5 * val_ar[f"metar_t2m_{lead_max}h"]
         log.info(
@@ -698,7 +830,11 @@ def main() -> None:
             val_ar.get("metar_t2m_9h", float("nan")), val_ar.get("metar_t2m_12h", float("nan")),
         )
         if args.ar_mode == "joint_strata_flow":
-            val_det = evaluate_ar(ema_model, val_loader, device, args.max_steps, t2m_std, ar_mode="strata_det")
+            val_det = evaluate_ar(
+                ema_model, val_loader, device, args.max_steps, t2m_std,
+                ar_mode="strata_det", cerra_delta_scale=cerra_delta_scale,
+                metar_delta_scale=metar_delta_scale, norm_profile=norm_profile,
+            )
             log.info(
                 "AR Ep %02d VAL  [det]   | CERRA T2m: 3h=%.2f°C 6h=%.2f°C 9h=%.2f°C 12h=%.2f°C | "
                 "METAR T2m: 3h=%.2f°C 6h=%.2f°C 9h=%.2f°C 12h=%.2f°C",

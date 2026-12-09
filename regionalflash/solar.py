@@ -64,3 +64,84 @@ def solar_step_features(
         axis=-1,
     )
     return feats.astype(np.float32)
+
+
+N_SOLAR_2D_CHANNELS = 3  # [insol(t0), insol(t0 + 1.5h), insol(t0 + 3h)]
+
+
+def _solar_ephemeris_scalar(unix_s: float) -> tuple[float, float, float, float, float]:
+    """Return scalar `(sin_dec, cos_dec, sin_gmst_ra, cos_gmst_ra, ecc_factor)` for `unix_s`.
+
+    Matches `sun_position` identically while factoring all time-only trigonometry out of
+    2D spatial grid evaluations. `ecc_factor = 1 + 0.0334 * cos(M)` accounts for Earth's
+    orbital eccentricity (~±3.3% seasonal TOA irradiance variation).
+    """
+    d = (float(unix_s) / _DAY_S) - 0.5 + _J1970 - _J2000
+    m = _RAD * (357.5291 + 0.98560028 * d)
+    c = _RAD * (1.9148 * np.sin(m) + 0.02 * np.sin(2.0 * m) + 0.0003 * np.sin(3.0 * m))
+    l = m + c + _RAD * 102.9372 + np.pi
+
+    sin_l = float(np.sin(l))
+    cos_l = float(np.cos(l))
+    sin_dec = float(np.sin(_OBLIQ)) * sin_l
+    cos_dec = float(np.sqrt(max(0.0, 1.0 - sin_dec * sin_dec)))
+    ra = float(np.arctan2(sin_l * np.cos(_OBLIQ), cos_l))
+    gmst_minus_ra = float(_RAD * (280.16 + 360.9856235 * d) - ra)
+    ecc_factor = float(1.0 + 0.0334 * np.cos(m))
+    return sin_dec, cos_dec, float(np.sin(gmst_minus_ra)), float(np.cos(gmst_minus_ra)), ecc_factor
+
+
+def toa_solar_insolation_2d(
+    unix_s: float,
+    sin_lat: np.ndarray,
+    cos_lat: np.ndarray,
+    sin_lon: np.ndarray,
+    cos_lon: np.ndarray,
+) -> np.ndarray:
+    """Fast exact 2D per-pixel normalized TOA solar insolation `(H, W)` in `[0, ~1.033]`.
+
+    Computes `max(0, sin(solar_altitude)) * ecc_factor` with zero per-pixel trig calls using
+    precomputed `(sin_lat, cos_lat, sin_lon, cos_lon)` arrays.
+    """
+    sin_dec, cos_dec, sin_g, cos_g, ecc = _solar_ephemeris_scalar(unix_s)
+    # h = (gmst - ra) + lon_rad  =>  cos(h) = cos(g)*cos(lon) - sin(g)*sin(lon)
+    cos_h = cos_g * cos_lon - sin_g * sin_lon
+    sin_alt = sin_lat * sin_dec + cos_lat * cos_dec * cos_h
+    return (np.maximum(sin_alt, 0.0) * ecc).astype(np.float32)
+
+
+def solar_step_insolation_2d(
+    cerra_t0_unix_s: float,
+    sin_lat: np.ndarray,
+    cos_lat: np.ndarray,
+    sin_lon: np.ndarray,
+    cos_lon: np.ndarray,
+    step_hours: float = 3.0,
+) -> np.ndarray:
+    """Return 3-channel 2D TOA solar insolation `(3, H, W)` for a forecast step `[t0, t0 + step_hours]`:
+    `[insol(t0), insol(t0 + 0.5 * step_hours), insol(t0 + step_hours)]`.
+    """
+    dt_s = float(step_hours) * 3600.0
+    i0 = toa_solar_insolation_2d(cerra_t0_unix_s, sin_lat, cos_lat, sin_lon, cos_lon)
+    im = toa_solar_insolation_2d(cerra_t0_unix_s + 0.5 * dt_s, sin_lat, cos_lat, sin_lon, cos_lon)
+    i1 = toa_solar_insolation_2d(cerra_t0_unix_s + dt_s, sin_lat, cos_lat, sin_lon, cos_lon)
+    return np.stack([i0, im, i1], axis=0)
+
+
+def solar_step_insolation_2d_from_latlon(
+    cerra_t0_unix_s: float,
+    lat_deg: np.ndarray,
+    lon_deg: np.ndarray,
+    step_hours: float = 3.0,
+) -> np.ndarray:
+    """Convenience wrapper computing `(3, H, W)` 2D TOA solar insolation directly from degree grids."""
+    lat_rad = np.asarray(lat_deg, dtype=np.float32) * np.float32(_RAD)
+    lon_rad = np.asarray(lon_deg, dtype=np.float32) * np.float32(_RAD)
+    return solar_step_insolation_2d(
+        cerra_t0_unix_s,
+        np.sin(lat_rad),
+        np.cos(lat_rad),
+        np.sin(lon_rad),
+        np.cos(lon_rad),
+        step_hours=step_hours,
+    )

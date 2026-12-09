@@ -14,9 +14,11 @@ multimodal regional setup (`CERRA(t) + Sat(t+2h) + Radar(t+2h) + METAR(t+2h)` ->
 import math
 
 import torch
+import torch.nn.functional as F
 
 from . import config
-from .solar import solar_step_features
+from .dataset import DEFAULT_NORM_VERSION, ObsNormProfile, get_norm_profile
+from .solar import solar_step_features, solar_step_insolation_2d_from_latlon
 
 C_CERRA = config.N_DYN_CHANNELS  # 57
 C_SAT = 11                       # 11 European SatWeave bands
@@ -61,6 +63,33 @@ def _build_metar_residual_mask(device: torch.device) -> torch.Tensor:
     return m.view(1, C_METAR, 1, 1)
 
 
+def _expand_grid_delta_scale(
+    cerra_delta_scale: torch.Tensor | None,
+    device: torch.device,
+    dtype: torch.dtype,
+    unbatched: bool = False,
+) -> torch.Tensor | None:
+    """Expand `(57,)` dimensionless CERRA `delta_std_3h / std` to `(1, 69, 1, 1)` or `(69, 1, 1)`."""
+    if cerra_delta_scale is None:
+        return None
+    full = torch.ones(C_GRID, device=device, dtype=dtype)
+    full[:C_CERRA] = cerra_delta_scale.to(device=device, dtype=dtype).clamp(min=1e-3)
+    return full.view(C_GRID, 1, 1) if unbatched else full.view(1, C_GRID, 1, 1)
+
+
+def _expand_metar_delta_scale(
+    metar_delta_scale: torch.Tensor | None,
+    device: torch.device,
+    dtype: torch.dtype,
+    unbatched: bool = False,
+) -> torch.Tensor | None:
+    """Expand `(6,)` dimensionless METAR `delta_std_3h / std` to `(1, 6, 1, 1)` or `(6, 1, 1)`."""
+    if metar_delta_scale is None:
+        return None
+    s = metar_delta_scale.to(device=device, dtype=dtype).clamp(min=1e-3)
+    return s.view(C_METAR, 1, 1) if unbatched else s.view(1, C_METAR, 1, 1)
+
+
 def trainer_step(
     model: torch.nn.Module,
     batch: dict[str, torch.Tensor],
@@ -69,10 +98,12 @@ def trainer_step(
     use_residual: bool = True,
     metar_drop_frac: float = 0.15,
     metar_loss_weight: float = 1.0,
-    sat_loss_weight: float = 0.35,
+    sat_loss_weight: float | None = None,
     radar_loss_weight: float = 0.25,
     metar_count_denom: float = 15.0,
     noise_rho: float = 0.0,
+    cerra_delta_scale: torch.Tensor | None = None,
+    metar_delta_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """One JiT x-prediction Rectified Flow training step on a 2-frame batch.
 
@@ -102,6 +133,7 @@ def trainer_step(
     met_m_tgt = batch["metar_mask_tgt"].to(device, non_blocking=True)
     static = batch["static"].to(device, non_blocking=True)
     landcover = batch["landcover"].to(device, non_blocking=True) if "landcover" in batch else None
+    solar_2d = batch["solar_2d"].to(device, non_blocking=True) if "solar_2d" in batch else None
     g_cond = batch["global_cond"].to(device, non_blocking=True)
 
     B, _, H, W = grid_ctx.shape
@@ -118,14 +150,24 @@ def trainer_step(
             met_m_ctx_in = met_m_ctx_in & ~drop
             met_any_ctx = met_any_ctx & ~drop
 
-    # Build clean x0 targets (residual for CERRA + slow METAR vars, absolute for Sat/Radar/fast METAR)
+    # Build clean x0 targets (residual for CERRA + slow METAR vars, absolute for Sat/Radar/fast METAR).
+    # When `cerra_delta_scale` / `metar_delta_scale` are supplied (v4 tendency norm), residual
+    # targets are divided by `delta_std_3h / std` so every channel has unit variance (SNR = 1 @ t = 0.5).
     if use_residual:
         g_rmask = _build_grid_residual_mask(device)
         m_rmask = _build_metar_residual_mask(device)
-        x0_grid = torch.where(g_rmask, grid_tgt - grid_ctx, grid_tgt)
+        g_scale = _expand_grid_delta_scale(cerra_delta_scale, device, grid_tgt.dtype, unbatched=False)
+        m_scale = _expand_metar_delta_scale(metar_delta_scale, device, metar_tgt.dtype, unbatched=False)
+        g_diff = grid_tgt - grid_ctx
+        if g_scale is not None:
+            g_diff = g_diff / g_scale
+        x0_grid = torch.where(g_rmask, g_diff, grid_tgt)
         # Only take METAR residual where context station is still valid after dropout (else absolute)
         both_valid = met_m_ctx_in & met_m_tgt.bool()
-        x0_metar = torch.where(m_rmask & both_valid, metar_tgt - metar_ctx_in, metar_tgt)
+        m_diff = metar_tgt - metar_ctx_in
+        if m_scale is not None:
+            m_diff = (m_diff / m_scale).clamp(-10.0, 10.0)
+        x0_metar = torch.where(m_rmask & both_valid, m_diff, metar_tgt)
     else:
         x0_grid = grid_tgt
         x0_metar = metar_tgt
@@ -158,6 +200,7 @@ def trainer_step(
         ctx_metar_mask=met_any_ctx.float(),
         static=static,
         landcover=landcover,
+        solar_2d=solar_2d,
     )
 
     # JiT x-prediction loss weighting: upweight data-end (t -> 0)
@@ -194,9 +237,10 @@ def trainer_step(
     else:
         loss_metar = (met_err * met_m).sum() / met_m.sum().clamp(min=1.0)
 
+    eff_sat_w = (1.2 if cerra_delta_scale is not None else 0.35) if sat_loss_weight is None else float(sat_loss_weight)
     total_loss = (
         loss_cerra
-        + sat_loss_weight * loss_sat
+        + eff_sat_w * loss_sat
         + radar_loss_weight * loss_radar
         + metar_loss_weight * loss_metar
     )
@@ -236,8 +280,11 @@ def sample_next_step(
     noise_rho: float = 0.0,
     seed: int | None = None,
     landcover: torch.Tensor | None = None,
+    solar_2d: torch.Tensor | None = None,
     solver: str = "euler",
     t_power: float = 1.0,
+    cerra_delta_scale: torch.Tensor | None = None,
+    metar_delta_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Euler or 2nd-order Heun rectified-flow x-prediction ODE sampler from t=1 -> 0 for a batch.
 
@@ -268,7 +315,16 @@ def sample_next_step(
             dim=1,
         )
         x_in = torch.stack([frame0, frame1], dim=2)
-        x0_g, x0_m = model(x_in, global_cond, metar_ctx, xt_m.to(metar_ctx.dtype), met_any_ctx, static, landcover=landcover)
+        x0_g, x0_m = model(
+            x_in,
+            global_cond,
+            metar_ctx,
+            xt_m.to(metar_ctx.dtype),
+            met_any_ctx,
+            static,
+            landcover=landcover,
+            solar_2d=solar_2d,
+        )
         x0_g = x0_g.float().clone()
         x0_m = x0_m.float()
 
@@ -316,12 +372,74 @@ def sample_next_step(
     if use_residual:
         g_rmask = _build_grid_residual_mask(device)
         m_rmask = _build_metar_residual_mask(device)
-        pred_grid = torch.where(g_rmask, xt_grid + grid_ctx, xt_grid)
-        pred_metar = torch.where(m_rmask & metar_mask_ctx.bool(), xt_metar + metar_ctx, xt_metar)
+        g_scale = _expand_grid_delta_scale(cerra_delta_scale, device, xt_grid.dtype, unbatched=False)
+        m_scale = _expand_metar_delta_scale(metar_delta_scale, device, xt_metar.dtype, unbatched=False)
+        g_step = xt_grid * g_scale if g_scale is not None else xt_grid
+        m_step = xt_metar * m_scale if m_scale is not None else xt_metar
+        pred_grid = torch.where(g_rmask, g_step + grid_ctx, xt_grid)
+        pred_metar = torch.where(m_rmask & metar_mask_ctx.bool(), m_step + metar_ctx, xt_metar)
     else:
         pred_grid, pred_metar = xt_grid, xt_metar
 
     return pred_grid, pred_metar
+
+
+def default_tile_stride(tile_size: int, patch_xy: int = 8) -> int:
+    """Return overlapping ~3/4 tile stride shifted off multiples of `patch_xy` by half a patch.
+
+    Avoids phase-locking adjacent multi-diffusion tiles onto identical DiT patch boundaries
+    (e.g. for tile_size=512, patch_xy=8: returns 380 instead of 384, keeping the same 3x3=9
+    tiles on the 1069x1069 CERRA grid while giving overlapping tiles half-patch shifted grids).
+    """
+    stride = (3 * int(tile_size)) // 4
+    p = int(patch_xy)
+    if p > 1 and stride > p and (stride % p == 0):
+        stride -= p // 2
+    return stride
+
+
+def _pad_spatial(t: torch.Tensor, pad_y: int, pad_x: int, mode: str) -> torch.Tensor:
+    """Pad trailing `(H, W)` dimensions of a 2D or 3D tensor."""
+    if pad_y == 0 and pad_x == 0:
+        return t
+    if t.ndim == 2:
+        out = F.pad(t.unsqueeze(0).unsqueeze(0), (pad_x, pad_x, pad_y, pad_y), mode=mode)
+        return out.squeeze(0).squeeze(0)
+    out = F.pad(t.unsqueeze(0), (pad_x, pad_x, pad_y, pad_y), mode=mode)
+    return out.squeeze(0)
+
+
+def _axis_tile_starts(
+    full_len: int,
+    pad: int,
+    p_len: int,
+    tile_len: int,
+    step: int,
+    offset: int,
+) -> list[int]:
+    """Compute 1D tile start coordinates covering `[pad, pad + full_len)` inside `full_len + 2 * pad`."""
+    if pad == 0:
+        starts = list(range(0, full_len - tile_len + 1, step))
+        if starts[-1] != full_len - tile_len:
+            starts.append(full_len - tile_len)
+        return starts
+
+    end_need = pad + full_len
+    max_start = full_len + 2 * pad - tile_len
+    starts = [offset]
+    while starts[-1] + tile_len < end_need:
+        nxt = starts[-1] + step
+        if nxt + tile_len >= end_need:
+            min_last = end_need - tile_len
+            target_phase = (offset + p_len // 2) % p_len
+            last = min_last + ((target_phase - min_last) % p_len)
+            if last > max_start:
+                last = min_last
+            if last > starts[-1]:
+                starts.append(last)
+            break
+        starts.append(nxt)
+    return starts
 
 
 @torch.no_grad()
@@ -346,11 +464,17 @@ def sample_tiled_europe(
     use_residual: bool = True,
     seed: int = 42,
     landcover_full: torch.Tensor | None = None,
+    solar_2d_full: torch.Tensor | None = None,
+    cerra_t0_unix_s: float | None = None,
     sat_mask_tgt_full: torch.Tensor | None = None,
     radar_mask_tgt_full: torch.Tensor | None = None,
     deterministic: bool = False,
     solver: str = "euler",
     t_power: float = 1.0,
+    patch_dither: bool = True,
+    final_step_shifts: int = 2,
+    cerra_delta_scale: torch.Tensor | None = None,
+    metar_delta_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Multi-Diffusion / Tiled Diffusion over the full 1069x1069 European grid.
 
@@ -359,35 +483,30 @@ def sample_tiled_europe(
     communicate seamlessly across the entire continent.
     Supports `solver="euler"` (N NFEs) and `solver="heun"` (2nd-order predictor-corrector, 2N - 1 NFEs),
     plus `t_power` (`> 1.0` concentrates steps near small `t`).
+
+    Anti-blocking (`patch_dither=True`, default):
+      - Pads the canvas by the model's spatial patch size `(ph, pw)` (e.g. 8x8) and cycles
+        tile origins through a low-discrepancy mod-`(ph, pw)` offset sequence across every ODE
+        evaluation and AR step (seeded from `seed`), breaking phase-locking of DiT patch edges.
+      - On the final ODE step (`is_last=True`), averages `final_step_shifts` (`1`, `2`, or `4`)
+        half-patch-shifted evaluations of the same trajectory state `xt` (`2` adds +1 NFE for a
+        diagonal `(ph//2, pw//2)` shift; `4` adds +3 NFEs for the full 2x2 half-patch grid).
     """
     if solver not in ("euler", "heun"):
         raise ValueError(f"Unsupported ODE solver '{solver}'. Expected 'euler' or 'heun'.")
+    if final_step_shifts not in (1, 2, 4):
+        raise ValueError(f"Unsupported final_step_shifts={final_step_shifts}. Expected 1, 2, or 4.")
 
     device = grid_ctx_full.device
     _, H_full, W_full = grid_ctx_full.shape
     sm_tgt_full = sat_mask_tgt_full if sat_mask_tgt_full is not None else sat_mask_full
     rm_tgt_full = radar_mask_tgt_full if radar_mask_tgt_full is not None else radar_mask_full
 
-    ys = list(range(0, H_full - patch_size + 1, stride))
-    if ys[-1] != H_full - patch_size:
-        ys.append(H_full - patch_size)
-    xs = list(range(0, W_full - patch_size + 1, stride))
-    if xs[-1] != W_full - patch_size:
-        xs.append(W_full - patch_size)
-    tiles = [(y0, x0) for y0 in ys for x0 in xs]
-
-    # Precompute static per-tile global conditioning base (solar + lat/lon + time) once across all ODE steps
-    tile_gc_base: list[torch.Tensor] = []
-    for y0, x0 in tiles:
-        cy, cx = y0 + patch_size // 2, x0 + patch_size // 2
-        c_lat = float(lat_full[cy, cx].item())
-        c_lon = float(lon_full[cy, cx].item())
-        lat_n = torch.tensor([(c_lat - 48.0) / 15.0], device=device, dtype=time_feats.dtype)
-        lon_n = torch.tensor([(c_lon - 10.0) / 25.0], device=device, dtype=time_feats.dtype)
-        sol_t = torch.from_numpy(
-            solar_step_features(ctx_unix_s, tgt_unix_s, noon_unix_s, c_lon, c_lat)
-        ).to(device=device, dtype=time_feats.dtype)
-        tile_gc_base.append(torch.cat([time_feats, lat_n, lon_n, sol_t], dim=0))
+    m_patch = getattr(model, "patch_size", (1, 8, 8))
+    ph, pw = int(m_patch[1]), int(m_patch[2])
+    use_dither = bool(patch_dither) and (ph > 1 or pw > 1)
+    pad_y, pad_x = (ph, pw) if use_dither else (0, 0)
+    H_pad, W_pad = H_full + 2 * pad_y, W_full + 2 * pad_x
 
     # 2D raised-cosine blending window (strictly positive everywhere)
     w1d = 0.5 * (1.0 - torch.cos(2.0 * math.pi * (torch.arange(patch_size, device=device, dtype=torch.float32) + 0.5) / patch_size))
@@ -405,32 +524,102 @@ def sample_tiled_europe(
         xt_metar_full = torch.randn((C_METAR, H_full, W_full), device=device, dtype=torch.float32, generator=gen)
     met_any_full = metar_mask_full.any(dim=0, keepdim=True).float()
 
-    def _eval_tiled_x0(
-        xt_g_in: torch.Tensor,
-        xt_m_in: torch.Tensor,
+    # Pre-pad static and frame-0 context tensors once across all ODE steps.
+    # Continuous fields & FOV masks use replicate padding (keeping sat/radar values consistent
+    # with their masks); sparse METAR & station mask use zero padding so border stations are
+    # never duplicated into the padded halo.
+    grid_ctx_pad = _pad_spatial(grid_ctx_full, pad_y, pad_x, mode="replicate")
+    sat_mask_pad = _pad_spatial(sat_mask_full, pad_y, pad_x, mode="replicate")
+    sm_tgt_pad = _pad_spatial(sm_tgt_full, pad_y, pad_x, mode="replicate")
+    radar_mask_pad = _pad_spatial(radar_mask_full, pad_y, pad_x, mode="replicate")
+    rm_tgt_pad = _pad_spatial(rm_tgt_full, pad_y, pad_x, mode="replicate")
+    static_pad = _pad_spatial(static_full, pad_y, pad_x, mode="replicate")
+    landcover_pad = _pad_spatial(landcover_full, pad_y, pad_x, mode="replicate") if landcover_full is not None else None
+    metar_ctx_pad = _pad_spatial(metar_ctx_full, pad_y, pad_x, mode="constant")
+    met_any_pad = _pad_spatial(met_any_full, pad_y, pad_x, mode="constant")
+
+    lat_pad_np = _pad_spatial(lat_full, pad_y, pad_x, mode="replicate").detach().cpu().numpy()
+    lon_pad_np = _pad_spatial(lon_full, pad_y, pad_x, mode="replicate").detach().cpu().numpy()
+
+    # Auto-compute 2D per-pixel TOA solar insolation when the model has `Solar2DEmbed`
+    if solar_2d_full is None and getattr(model, "c_solar_2d", 0) > 0:
+        t0_cerra_s = float(cerra_t0_unix_s) if cerra_t0_unix_s is not None else float(ctx_unix_s - 7200.0)
+        sol_pad_np = solar_step_insolation_2d_from_latlon(
+            t0_cerra_s, lat_pad_np, lon_pad_np, step_hours=float(config.STEP_HOURS),
+        )
+        solar_2d_pad: torch.Tensor | None = torch.from_numpy(sol_pad_np).to(device=device, dtype=grid_ctx_full.dtype)
+    elif solar_2d_full is not None:
+        solar_2d_pad = _pad_spatial(solar_2d_full, pad_y, pad_x, mode="replicate")
+    else:
+        solar_2d_pad = None
+
+    gc_cache: dict[tuple[int, int], torch.Tensor] = {}
+
+    def _get_tile_gc_base(y0: int, x0: int) -> torch.Tensor:
+        key = (y0, x0)
+        cached = gc_cache.get(key)
+        if cached is not None:
+            return cached
+        cy, cx = y0 + patch_size // 2, x0 + patch_size // 2
+        c_lat = float(lat_pad_np[cy, cx])
+        c_lon = float(lon_pad_np[cy, cx])
+        lat_n = torch.tensor([(c_lat - 48.0) / 15.0], device=device, dtype=time_feats.dtype)
+        lon_n = torch.tensor([(c_lon - 10.0) / 25.0], device=device, dtype=time_feats.dtype)
+        sol_t = torch.from_numpy(
+            solar_step_features(ctx_unix_s, tgt_unix_s, noon_unix_s, c_lon, c_lat)
+        ).to(device=device, dtype=time_feats.dtype)
+        gc_base = torch.cat([time_feats, lat_n, lon_n, sol_t], dim=0)
+        gc_cache[key] = gc_base
+        return gc_base
+
+    # Low-discrepancy mod-(ph, pw) shift schedule across AR steps (`seed`) and ODE NFEs (`eval_idx`).
+    # Coprime steps (3, 5) mod 8 visit all 8 phases along both axes with distinct diagonal paths.
+    step_y = 3 if math.gcd(3, ph) == 1 else 1
+    step_x = 5 if math.gcd(5, pw) == 1 else 1
+    phase_y0 = (int(seed) * step_y) % ph if use_dither else 0
+    phase_x0 = (int(seed) * step_x) % pw if use_dither else 0
+    eval_counter = 0
+
+    def _next_shift() -> tuple[int, int]:
+        nonlocal eval_counter
+        if not use_dither:
+            return 0, 0
+        dy = (phase_y0 + eval_counter * step_y) % ph
+        dx = (phase_x0 + eval_counter * step_x) % pw
+        eval_counter += 1
+        return dy, dx
+
+    def _eval_tiled_x0_at_shift(
+        xt_g_pad: torch.Tensor,
+        xt_m_pad: torch.Tensor,
         t_val: torch.Tensor,
-        release_metar: bool,
+        dy: int,
+        dx: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        acc_grid = torch.zeros((C_GRID, H_full, W_full), device=device, dtype=torch.float32)
-        acc_metar = torch.zeros((C_METAR, H_full, W_full), device=device, dtype=torch.float32)
-        acc_w = torch.zeros((1, H_full, W_full), device=device, dtype=torch.float32)
+        ys = _axis_tile_starts(H_full, pad_y, ph, patch_size, stride, dy)
+        xs = _axis_tile_starts(W_full, pad_x, pw, patch_size, stride, dx)
+        tiles = [(y0, x0) for y0 in ys for x0 in xs]
+
+        acc_grid = torch.zeros((C_GRID, H_pad, W_pad), device=device, dtype=torch.float32)
+        acc_metar = torch.zeros((C_METAR, H_pad, W_pad), device=device, dtype=torch.float32)
+        acc_w = torch.zeros((1, H_pad, W_pad), device=device, dtype=torch.float32)
         t_1d = t_val.to(dtype=time_feats.dtype).view(1)
 
         for bi in range(0, len(tiles), tile_batch_size):
             batch_tiles = tiles[bi : bi + tile_batch_size]
-            f0_list, f1_list, cm_list, nm_list, cmm_list, st_list, gc_list, lc_list = [], [], [], [], [], [], [], []
-            for ti_local, (y0, x0) in enumerate(batch_tiles):
+            f0_list, f1_list, cm_list, nm_list, cmm_list, st_list, gc_list, lc_list, sol_list = [], [], [], [], [], [], [], [], []
+            for y0, x0 in batch_tiles:
                 y1, x1 = y0 + patch_size, x0 + patch_size
-                g0 = grid_ctx_full[:, y0:y1, x0:x1]
-                m0 = metar_ctx_full[:, y0:y1, x0:x1]
-                sm0 = sat_mask_full[:, y0:y1, x0:x1]
-                rm0 = radar_mask_full[:, y0:y1, x0:x1]
-                sm1 = sm_tgt_full[:, y0:y1, x0:x1]
-                rm1 = rm_tgt_full[:, y0:y1, x0:x1]
-                ma = met_any_full[:, y0:y1, x0:x1]
-                st = static_full[:, y0:y1, x0:x1]
-                gn = xt_g_in[:, y0:y1, x0:x1].to(grid_ctx_full.dtype)
-                mn = xt_m_in[:, y0:y1, x0:x1].to(metar_ctx_full.dtype)
+                g0 = grid_ctx_pad[:, y0:y1, x0:x1]
+                m0 = metar_ctx_pad[:, y0:y1, x0:x1]
+                sm0 = sat_mask_pad[:, y0:y1, x0:x1]
+                rm0 = radar_mask_pad[:, y0:y1, x0:x1]
+                sm1 = sm_tgt_pad[:, y0:y1, x0:x1]
+                rm1 = rm_tgt_pad[:, y0:y1, x0:x1]
+                ma = met_any_pad[:, y0:y1, x0:x1]
+                st = static_pad[:, y0:y1, x0:x1]
+                gn = xt_g_pad[:, y0:y1, x0:x1].to(grid_ctx_full.dtype)
+                mn = xt_m_pad[:, y0:y1, x0:x1].to(metar_ctx_full.dtype)
 
                 f0_list.append(torch.cat([g0, m0, sm0, rm0, ma, st], dim=0))
                 f1_list.append(torch.cat([gn, mn, sm1, rm1, ma, st], dim=0))
@@ -438,9 +627,11 @@ def sample_tiled_europe(
                 nm_list.append(mn)
                 cmm_list.append(ma)
                 st_list.append(st)
-                if landcover_full is not None:
-                    lc_list.append(landcover_full[:, y0:y1, x0:x1])
-                gc_list.append(torch.cat([tile_gc_base[bi + ti_local], t_1d], dim=0))
+                if landcover_pad is not None:
+                    lc_list.append(landcover_pad[:, y0:y1, x0:x1])
+                if solar_2d_pad is not None:
+                    sol_list.append(solar_2d_pad[:, y0:y1, x0:x1])
+                gc_list.append(torch.cat([_get_tile_gc_base(y0, x0), t_1d], dim=0))
 
             x_in = torch.stack([torch.stack(f0_list, dim=0), torch.stack(f1_list, dim=0)], dim=2)
             x0_g, x0_m = model(
@@ -451,6 +642,7 @@ def sample_tiled_europe(
                 torch.stack(cmm_list, dim=0),
                 torch.stack(st_list, dim=0),
                 landcover=(torch.stack(lc_list, dim=0) if lc_list else None),
+                solar_2d=(torch.stack(sol_list, dim=0) if sol_list else None),
             )
             x0_g_f = x0_g.float()
             x0_m_f = x0_m.float()
@@ -461,8 +653,50 @@ def sample_tiled_europe(
                 acc_metar[:, y0:y1, x0:x1] += x0_m_f[ti] * win
                 acc_w[:, y0:y1, x0:x1] += win
 
-        x0_grid_full = torch.nan_to_num(acc_grid / acc_w, nan=0.0, posinf=8.0, neginf=-8.0)
-        x0_metar_full = torch.nan_to_num(acc_metar / acc_w, nan=0.0, posinf=10.0, neginf=-6.0)
+        ys_c = slice(pad_y, pad_y + H_full)
+        xs_c = slice(pad_x, pad_x + W_full)
+        w_crop = acc_w[:, ys_c, xs_c]
+        x0_grid_full = torch.nan_to_num(acc_grid[:, ys_c, xs_c] / w_crop, nan=0.0, posinf=12.0, neginf=-12.0)
+        x0_metar_full = torch.nan_to_num(acc_metar[:, ys_c, xs_c] / w_crop, nan=0.0, posinf=12.0, neginf=-12.0)
+        return x0_grid_full, x0_metar_full
+
+    def _eval_tiled_x0(
+        xt_g_in: torch.Tensor,
+        xt_m_in: torch.Tensor,
+        t_val: torch.Tensor,
+        release_metar: bool,
+        n_shifts: int = 1,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # Reflect-pad noisy states so white-noise variance and smoothness stay intact in the halo
+        xt_g_pad = _pad_spatial(xt_g_in, pad_y, pad_x, mode="reflect")
+        xt_m_pad = _pad_spatial(xt_m_in, pad_y, pad_x, mode="reflect")
+
+        dy0, dx0 = _next_shift()
+        if (not use_dither) or n_shifts <= 1:
+            shifts = [(dy0, dx0)]
+        elif n_shifts == 2:
+            shifts = [(dy0, dx0), ((dy0 + ph // 2) % ph, (dx0 + pw // 2) % pw)]
+        else:
+            shifts = [
+                (dy0, dx0),
+                ((dy0 + ph // 2) % ph, dx0),
+                (dy0, (dx0 + pw // 2) % pw),
+                ((dy0 + ph // 2) % ph, (dx0 + pw // 2) % pw),
+            ]
+
+        x0_g_sum: torch.Tensor | None = None
+        x0_m_sum: torch.Tensor | None = None
+        for sy, sx in shifts:
+            g_s, m_s = _eval_tiled_x0_at_shift(xt_g_pad, xt_m_pad, t_val, sy, sx)
+            if x0_g_sum is None:
+                x0_g_sum, x0_m_sum = g_s, m_s
+            else:
+                x0_g_sum = x0_g_sum + g_s
+                x0_m_sum = x0_m_sum + m_s
+
+        inv_n = 1.0 / float(len(shifts))
+        x0_grid_full = x0_g_sum * inv_n
+        x0_metar_full = x0_m_sum * inv_n
 
         # On-manifold forcing (FlashEdges): zero off-coverage SatWeave & OPERA Radar x0 at every step
         x0_grid_full[C_CERRA : C_CERRA + C_SAT] = torch.where(
@@ -487,7 +721,13 @@ def sample_tiled_europe(
         t_nxt = ts[step_i + 1]
         is_last = (step_i == n_steps - 1)
 
-        x0_g1, x0_m1 = _eval_tiled_x0(xt_grid_full, xt_metar_full, t_cur, release_metar=is_last)
+        x0_g1, x0_m1 = _eval_tiled_x0(
+            xt_grid_full,
+            xt_metar_full,
+            t_cur,
+            release_metar=is_last,
+            n_shifts=(final_step_shifts if is_last else 1),
+        )
 
         if is_last:
             xt_grid_full, xt_metar_full = x0_g1, x0_m1
@@ -504,7 +744,7 @@ def sample_tiled_europe(
             xt_g_pred = xt_grid_full - dt * v_g1
             xt_m_pred = xt_metar_full - dt * v_m1
 
-            x0_g2, x0_m2 = _eval_tiled_x0(xt_g_pred, xt_m_pred, t_nxt, release_metar=False)
+            x0_g2, x0_m2 = _eval_tiled_x0(xt_g_pred, xt_m_pred, t_nxt, release_metar=False, n_shifts=1)
             v_g2 = (xt_g_pred - x0_g2) / t_nxt_f
             v_m2 = (xt_m_pred - x0_m2) / t_nxt_f
             xt_grid_full = xt_grid_full - 0.5 * dt * (v_g1 + v_g2)
@@ -515,8 +755,12 @@ def sample_tiled_europe(
     if use_residual:
         g_rmask = _build_grid_residual_mask(device).squeeze(0)
         m_rmask = _build_metar_residual_mask(device).squeeze(0)
-        pred_grid_full = torch.where(g_rmask, xt_grid_full + grid_ctx_full, xt_grid_full)
-        pred_metar_full = torch.where(m_rmask & metar_mask_full.bool(), xt_metar_full + metar_ctx_full, xt_metar_full)
+        g_scale = _expand_grid_delta_scale(cerra_delta_scale, device, xt_grid_full.dtype, unbatched=True)
+        m_scale = _expand_metar_delta_scale(metar_delta_scale, device, xt_metar_full.dtype, unbatched=True)
+        g_step = xt_grid_full * g_scale if g_scale is not None else xt_grid_full
+        m_step = xt_metar_full * m_scale if m_scale is not None else xt_metar_full
+        pred_grid_full = torch.where(g_rmask, g_step + grid_ctx_full, xt_grid_full)
+        pred_metar_full = torch.where(m_rmask & metar_mask_full.bool(), m_step + metar_ctx_full, xt_metar_full)
     else:
         pred_grid_full, pred_metar_full = xt_grid_full, xt_metar_full
 
@@ -530,17 +774,23 @@ def project_ar_feedback(
     sat_mask: torch.Tensor,
     radar_mask: torch.Tensor,
     metar_station_mask: torch.Tensor,
+    norm_profile: ObsNormProfile | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Project predicted (grid, metar) back onto the exact training context manifold for AR rollouts.
 
     Matches `dataset.py` normalization & FlashEdges `inference_engine.py` on-manifold AR feedback:
       - CERRA (0:57): clamp to [-8, 8]
-      - SatWeave (57:68): clamp to [-5, 5] and zero outside `sat_mask`
-      - OPERA Radar (68:69): clamp to [0, 4] and zero outside `radar_mask`
-      - METAR (0:6): clamp to [-6, 10] and re-sparsify to `metar_station_mask`
+      - SatWeave (57:68): clamp to `norm_profile.sat_clip` and zero outside `sat_mask`
+      - OPERA Radar (68:69): clamp to `norm_profile.radar_clip` and zero outside `radar_mask`
+      - METAR (0:6): clamp to `norm_profile.metar_clip` and re-sparsify to `metar_station_mask`
         (zeroing non-station pixels so AR steps 2+ stay on the sparse training manifold)
     Works on both unbatched (C, H, W) and batched (B, C, H, W) tensors.
     """
+    prof = norm_profile or get_norm_profile(DEFAULT_NORM_VERSION)
+    sat_lo, sat_hi = prof.sat_clip
+    rad_lo, rad_hi = prof.radar_clip
+    met_lo, met_hi = prof.metar_clip
+
     g = torch.nan_to_num(pred_grid, nan=0.0).clone()
     m = torch.nan_to_num(pred_metar, nan=0.0).clone()
 
@@ -549,10 +799,10 @@ def project_ar_feedback(
     mm = (metar_station_mask > 0.5)
 
     g[..., :C_CERRA, :, :] = g[..., :C_CERRA, :, :].clamp(-8.0, 8.0)
-    sat_slice = g[..., C_CERRA : C_CERRA + C_SAT, :, :].clamp(-5.0, 5.0)
+    sat_slice = g[..., C_CERRA : C_CERRA + C_SAT, :, :].clamp(sat_lo, sat_hi)
     g[..., C_CERRA : C_CERRA + C_SAT, :, :] = torch.where(sm, sat_slice, torch.zeros_like(sat_slice))
-    rad_slice = g[..., C_CERRA + C_SAT :, :, :].clamp(0.0, 4.0)
+    rad_slice = g[..., C_CERRA + C_SAT :, :, :].clamp(rad_lo, rad_hi)
     g[..., C_CERRA + C_SAT :, :, :] = torch.where(rm, rad_slice, torch.zeros_like(rad_slice))
 
-    m = torch.where(mm, m.clamp(-6.0, 10.0), torch.zeros_like(m))
+    m = torch.where(mm, m.clamp(met_lo, met_hi), torch.zeros_like(m))
     return g, m

@@ -25,14 +25,13 @@ import torch
 
 from regionalflash import config
 from regionalflash.dataset import (
-    METAR_STD,
-    RADAR_SCALE,
-    SAT_MEAN,
-    SAT_STD,
+    ObsNormProfile,
     RegionalFlashMultimodalDataset,
+    get_norm_profile,
+    load_cerra_delta_scale,
 )
-from regionalflash.flow import project_ar_feedback, sample_tiled_europe
-from regionalflash.model import RegionalFlashJiT3D, infer_metar_head_type
+from regionalflash.flow import default_tile_stride, project_ar_feedback, sample_tiled_europe
+from regionalflash.model import RegionalFlashJiT3D, infer_metar_head_type, infer_solar_2d_channels
 
 log = logging.getLogger(__name__)
 
@@ -56,7 +55,7 @@ def _read_region_frame(
         raw_s = np.asarray(ds.sat_arrays[per][li, y0 : y0 + H, x0 : x0 + W, :], dtype=np.float32)
         vals_s = np.transpose(raw_s[..., :11], (2, 0, 1))
         sm = (raw_s[..., 11:12] > 0.5).transpose(2, 0, 1).astype(np.float32)
-        s = np.where(sm > 0.5, np.clip((vals_s - SAT_MEAN[:, None, None]) / SAT_STD[:, None, None], -5.0, 5.0), 0.0)
+        s = ds.norm_profile.normalize_sat(vals_s, sm)
     else:
         s = np.zeros((11, H, W), dtype=np.float32)
         sm = np.zeros((1, H, W), dtype=np.float32)
@@ -64,7 +63,7 @@ def _read_region_frame(
     if ds.radar_arr is not None:
         raw_r = np.asarray(ds.radar_arr[t_idx, y0 : y0 + H, x0 : x0 + W, :], dtype=np.float32)
         rm = (raw_r[..., 1:2] > 0.5).transpose(2, 0, 1).astype(np.float32)
-        r = np.where(rm > 0.5, np.clip(raw_r[..., 0:1].transpose(2, 0, 1) / RADAR_SCALE, 0.0, 4.0), 0.0)
+        r = ds.norm_profile.normalize_radar(raw_r[..., 0:1].transpose(2, 0, 1), rm)
     else:
         r = np.zeros((1, H, W), dtype=np.float32)
         rm = np.zeros((1, H, W), dtype=np.float32)
@@ -102,8 +101,8 @@ def _plot_grid(
     xslice: slice,
     rad_i: int,
     ir11_i: int,
+    norm_profile: ObsNormProfile,
 ) -> None:
-    ir_mean, ir_std = float(SAT_MEAN[8]), float(SAT_STD[8])
     h_span = (yslice.stop or lsm.shape[0]) - (yslice.start or 0)
     pstep = 2 if h_span > 512 else 1
     ys = slice(yslice.start, yslice.stop, pstep)
@@ -112,7 +111,7 @@ def _plot_grid(
     orog_z = orog[ys, xs]
 
     # Auto-calibrate IR11 colormap from observed valid pixels
-    ref_ir = (gt_grids[1][ir11_i] * ir_std + ir_mean)[ys, xs]
+    ref_ir = norm_profile.denormalize_sat(gt_grids[1][ir11_i], band_idx=8)[ys, xs]
     ref_sm = gt_s_masks[1][0][ys, xs] > 0.5
     if ref_sm.any():
         ir_vmin, ir_vmax = np.percentile(ref_ir[ref_sm], [1, 99])
@@ -123,10 +122,10 @@ def _plot_grid(
     for col, step in enumerate(show_steps):
         lead_h = 3 * (step + 1)
         t_str = str(ts_df.loc[start_idx + step + 1, "timestamp_utc"])[5:16]
-        gt_dbz = (gt_grids[step + 1][rad_i] * RADAR_SCALE)[ys, xs]
-        pr_dbz = (pred_grids[step, rad_i] * RADAR_SCALE)[ys, xs]
-        gt_ir = (gt_grids[step + 1][ir11_i] * ir_std + ir_mean)[ys, xs]
-        pr_ir = (pred_grids[step, ir11_i] * ir_std + ir_mean)[ys, xs]
+        gt_dbz = norm_profile.denormalize_radar(gt_grids[step + 1][rad_i])[ys, xs]
+        pr_dbz = norm_profile.denormalize_radar(pred_grids[step, rad_i])[ys, xs]
+        gt_ir = norm_profile.denormalize_sat(gt_grids[step + 1][ir11_i], band_idx=8)[ys, xs]
+        pr_ir = norm_profile.denormalize_sat(pred_grids[step, ir11_i], band_idx=8)[ys, xs]
 
         for r_i, (arr, stitle) in enumerate([
             (gt_dbz, f"+{lead_h}h ({t_str})\nOBS Radar (dBZ)"),
@@ -170,7 +169,9 @@ def main() -> None:
     p.add_argument("--solver", choices=["euler", "heun"], default="euler", help="ODE solver (euler or 2nd-order heun)")
     p.add_argument("--t-power", type=float, default=1.0, help="Time schedule power (>1 concentrates steps near t=0)")
     p.add_argument("--domain-size", type=int, default=1069, help="Domain size (1069 = full Europe!)")
-    p.add_argument("--stride", type=int, default=0, help="Tile stride (0 = auto 3/4 of model img_size)")
+    p.add_argument("--stride", type=int, default=0, help="Tile stride (0 = auto non-mod-8 ~3/4 of model img_size)")
+    p.add_argument("--no-patch-dither", action="store_true", help="Disable mod-8 tile dithering (legacy fixed tile grid)")
+    p.add_argument("--final-step-shifts", type=int, choices=[1, 2, 4], default=2, help="Half-patch shift passes averaged on final ODE step")
     p.add_argument("--tile-batch-size", type=int, default=16)
     p.add_argument("--deterministic", action="store_true", help="1-step STRATA deterministic mode (t=1.0, xt=0)")
     p.add_argument("--no-plot", action="store_true", help="Skip saving matplotlib figures")
@@ -184,11 +185,15 @@ def main() -> None:
     ema_sd = ckpt["ema"]
     lc_w = ema_sd.get("landcover_embed.soft_emb.0.weight")
     c_landcover = int(lc_w.shape[1]) if lc_w is not None else 0
+    c_solar_2d = infer_solar_2d_channels(ema_sd)
+    norm_version = str(c_args.get("norm_version", "v3"))
+    norm_profile = get_norm_profile(norm_version)
     tile_size = int(c_args.get("img_size", config.PATCH_SIZE))
-    stride = args.stride if args.stride > 0 else (3 * tile_size) // 4
+    patch_xy = int(c_args.get("patch_xy", 8))
+    stride = args.stride if args.stride > 0 else default_tile_stride(tile_size, patch_xy)
     model = RegionalFlashJiT3D(
         img_size=(tile_size, tile_size),
-        patch_size=(1, c_args.get("patch_xy", 8), c_args.get("patch_xy", 8)),
+        patch_size=(1, patch_xy, patch_xy),
         embed_dim=c_args.get("embed_dim", 1024),
         depth=c_args.get("depth", 12),
         num_heads=c_args.get("num_heads", 16),
@@ -196,15 +201,25 @@ def main() -> None:
         metar_head_type=infer_metar_head_type(ema_sd),
         metar_head_layers=c_args.get("metar_head_layers", 2),
         c_landcover=c_landcover,
+        c_solar_2d=c_solar_2d,
     ).to(device)
     model.load_state_dict(ema_sd)
     model.eval()
+    cerra_delta_scale = (
+        torch.from_numpy(load_cerra_delta_scale(args.data_dir)).to(device)
+        if norm_profile.tendency_norm else None
+    )
+    metar_delta_scale = (
+        torch.from_numpy(norm_profile.metar_residual_scale).to(device)
+        if norm_profile.tendency_norm else None
+    )
     log.info(
-        "Loaded EMA checkpoint %s (epoch=%s, best_val=%.4f, tile=%d, stride=%d, landcover=%d)",
-        args.ckpt, ckpt.get("epoch"), ckpt.get("best_val", float("nan")), tile_size, stride, c_landcover,
+        "Loaded EMA checkpoint %s (epoch=%s, best_val=%.4f, tile=%d, stride=%d, landcover=%d, solar_2d=%d, norm=%s)",
+        args.ckpt, ckpt.get("epoch"), ckpt.get("best_val", float("nan")),
+        tile_size, stride, c_landcover, c_solar_2d, norm_profile.version,
     )
 
-    ds = RegionalFlashMultimodalDataset(args.data_dir, split=args.split, random_crop=False)
+    ds = RegionalFlashMultimodalDataset(args.data_dir, split=args.split, random_crop=False, norm_version=norm_version)
     if c_landcover > 0 and ds.landcover is None:
         raise FileNotFoundError(f"Checkpoint expects c_landcover={c_landcover}, but landcover_5km.zarr was not found in {args.data_dir}")
     ts_df = pd.read_parquet(Path(args.data_dir) / "timestamps.parquet")
@@ -297,6 +312,10 @@ def main() -> None:
                     deterministic=args.deterministic,
                     solver=args.solver,
                     t_power=args.t_power,
+                    patch_dither=(not args.no_patch_dither),
+                    final_step_shifts=args.final_step_shifts,
+                    cerra_delta_scale=cerra_delta_scale,
+                    metar_delta_scale=metar_delta_scale,
                 )
             pred_g_f = pred_g.float()
             pred_m_f = pred_m.float()
@@ -305,7 +324,9 @@ def main() -> None:
             # On-manifold AR feedback (ported from FlashEdges):
             # clamp CERRA/Sat/Radar/METAR, zero off-coverage sat & radar, and
             # re-sparsify METAR back to station pixels so steps 2+ stay on-manifold.
-            cur_g, cur_m = project_ar_feedback(pred_g_f, pred_m_f, sm_next, rm_next, cur_mm)
+            cur_g, cur_m = project_ar_feedback(
+                pred_g_f, pred_m_f, sm_next, rm_next, cur_mm, norm_profile=norm_profile,
+            )
             log.info("  member %d/%d | step %d/%d (+%02dh) done", mem + 1, args.n_members, step + 1, args.lead_steps, 3 * (step + 1))
 
     if device.type == "cuda":
@@ -324,9 +345,8 @@ def main() -> None:
     u10_mean, u10_std = float(ds.cerra_mean[u10_i, 0, 0]), float(ds.cerra_std[u10_i, 0, 0])
     v10_mean, v10_std = float(ds.cerra_mean[v10_i, 0, 0]), float(ds.cerra_std[v10_i, 0, 0])
     ir11_i = 57 + 8
-    ir11_mean, ir11_std = float(SAT_MEAN[8]), float(SAT_STD[8])
     rad_i = 68
-    met_t2m_std = float(METAR_STD[0])
+    met_t2m_std = float(norm_profile.metar_std[0])
 
     mean_grids = ens_grids.mean(axis=0)
     mean_metars = ens_metars.mean(axis=0)
@@ -363,15 +383,15 @@ def main() -> None:
         pr_v10 = mean_grids[step, v10_i] * v10_std + v10_mean
         wind10_mae = float(np.sqrt((pr_u10 - gt_u10) ** 2 + (pr_v10 - gt_v10) ** 2).mean())
 
-        gt_ir = gt_g[ir11_i] * ir11_std + ir11_mean
-        pr_ir = mean_grids[step, ir11_i] * ir11_std + ir11_mean
+        gt_ir = norm_profile.denormalize_sat(gt_g[ir11_i], band_idx=8)
+        pr_ir = norm_profile.denormalize_sat(mean_grids[step, ir11_i], band_idx=8)
         ir11_mae = float(np.abs(pr_ir[sm] - gt_ir[sm]).mean()) if sm.any() else float("nan")
 
         # Mean normalized CERRA MSE across all 57 channels (overall synoptic/state error)
         cerra_all_rmse = float(np.sqrt(np.mean((mean_grids[step, :57] - gt_g[:57]) ** 2)))
 
-        gt_dbz = gt_g[rad_i] * RADAR_SCALE
-        pr_dbz = ens_grids[0, step, rad_i] * RADAR_SCALE
+        gt_dbz = norm_profile.denormalize_radar(gt_g[rad_i])
+        pr_dbz = norm_profile.denormalize_radar(ens_grids[0, step, rad_i])
 
         cev_valid = cev_mask & rm
         csi20 = _csi(pr_dbz[cev_valid], gt_dbz[cev_valid], 20.0)
@@ -440,7 +460,7 @@ def main() -> None:
             args.out_dir / f"cevenol_full_{S}_t{args.start_idx}{suffix}.png",
             f"RegionalFlash ({args.solver} s={args.ode_steps} p={args.t_power:g}) — Pan-EU {S}x{S} (init {t0_str[:16]} UTC)",
             gt_grids, ens_grids[0], gt_s_masks, lsm_sub, orog_sub, ts_df, args.start_idx, show_steps,
-            slice(0, S), slice(0, S), rad_i, ir11_i,
+            slice(0, S), slice(0, S), rad_i, ir11_i, norm_profile,
         )
 
         # 2. Zoomed Cévennes / France view from the exact same full-Europe rollout
@@ -451,7 +471,7 @@ def main() -> None:
                 args.out_dir / f"cevenol_full_{S}_zoom_t{args.start_idx}{suffix}.png",
                 f"RegionalFlash ({args.solver} s={args.ode_steps} p={args.t_power:g}) — Cévennes Zoom (init {t0_str[:16]} UTC)",
                 gt_grids, ens_grids[0], gt_s_masks, lsm_sub, orog_sub, ts_df, args.start_idx, show_steps,
-                slice(zy0, zy1), slice(zx0, zx1), rad_i, ir11_i,
+                slice(zy0, zy1), slice(zx0, zx1), rad_i, ir11_i, norm_profile,
             )
 
 

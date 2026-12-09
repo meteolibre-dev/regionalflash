@@ -27,6 +27,7 @@ import numpy as np
 import pandas as pd
 
 from regionalflash import config as rf_config
+from regionalflash.dataset import DEFAULT_NORM_VERSION
 from regionalflash.live_icon import _make_session as _make_icon_session
 from regionalflash.live_icon import fetch_icon_57ch, resolve_icon_cycle
 from regionalflash.live_obs import (
@@ -120,6 +121,7 @@ def write_input_h5(
         hf.attrs["meta_json"] = json.dumps(meta)
         hf.attrs["grid_ny"] = int(rf_config.GRID_NY)
         hf.attrs["grid_nx"] = int(rf_config.GRID_NX)
+        hf.attrs["norm_version"] = DEFAULT_NORM_VERSION
 
     tmp_path.replace(out_path)
     log.info("Wrote input H5 -> %s (%.1f MB)", out_path, out_path.stat().st_size / 1e6)

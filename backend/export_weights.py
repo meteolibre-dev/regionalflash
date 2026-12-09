@@ -16,7 +16,8 @@ from safetensors.torch import save_file
 import torch
 
 from regionalflash import config as rf_config
-from regionalflash.model import infer_metar_head_type
+from regionalflash.dataset import get_norm_profile
+from regionalflash.model import infer_metar_head_type, infer_solar_2d_channels
 
 log = logging.getLogger("regionalflash.backend.export_weights")
 
@@ -36,6 +37,9 @@ def export_ema_safetensors(
 
     lc_w = ema_sd.get("landcover_embed.soft_emb.0.weight")
     c_landcover = int(lc_w.shape[1]) if lc_w is not None else 0
+    c_solar_2d = infer_solar_2d_channels(ema_sd)
+    norm_version = str(c_args.get("norm_version", "v3"))
+    norm_prof = get_norm_profile(norm_version)
 
     clean_sd = {
         k: v.detach().to(dtype=torch_dtype).contiguous()
@@ -55,6 +59,9 @@ def export_ema_safetensors(
         "depth": int(c_args.get("depth", 12)),
         "num_heads": int(c_args.get("num_heads", 16)),
         "c_landcover": c_landcover,
+        "c_solar_2d": c_solar_2d,
+        "norm_version": norm_prof.version,
+        "tendency_norm": norm_prof.tendency_norm,
         "metar_head_type": infer_metar_head_type(ema_sd),
         "metar_head_layers": int(c_args.get("metar_head_layers", 2)),
     }

@@ -24,9 +24,17 @@ import torch
 from torch.utils.data import DataLoader
 
 from . import config
-from .dataset import METAR_STD, RegionalFlashMultimodalDataset, seed_worker
+from .dataset import (
+    DEFAULT_NORM_VERSION,
+    ObsNormProfile,
+    RegionalFlashMultimodalDataset,
+    get_norm_profile,
+    load_cerra_delta_scale,
+    seed_worker,
+)
 from .flow import sample_next_step, trainer_step
 from .model import RegionalFlashJiT3D
+from .solar import N_SOLAR_2D_CHANNELS
 
 log = logging.getLogger("regionalflash.train")
 
@@ -59,8 +67,20 @@ def download_from_hf(
     )
 
 
-def build_cerra_channel_weights(data_dir: Path, device: torch.device) -> torch.Tensor:
-    """FastNet-style inverse normalized 3h-tendency variance weights (mean = 1)."""
+def build_cerra_channel_weights(
+    data_dir: Path,
+    device: torch.device,
+    tendency_norm: bool = False,
+) -> torch.Tensor:
+    """Per-channel CERRA loss weights (mean = 1).
+
+    When `tendency_norm=True` (v4), every CERRA residual target `x0` is already divided by
+    `delta_std_3h / std` to exact unit variance, so uniform `1.0` weights balance all 57 channels
+    without clamping distortion. When `tendency_norm=False` (legacy v3), applies FastNet-style
+    inverse normalized 3h-tendency variance weights clipped to `[0.2, 5.0]`.
+    """
+    if tendency_norm:
+        return torch.ones(config.N_DYN_CHANNELS, dtype=torch.float32, device=device)
     stats = json.loads((data_dir / "norm_stats.json").read_text())
     std = np.asarray(stats["std"], dtype=np.float64)
     dstd = np.asarray(stats["delta_std_3h"], dtype=np.float64)
@@ -89,13 +109,18 @@ def evaluate(
     sample_batches: int = 4,
     sample_steps: int = 12,
     use_residual: bool = True,
+    cerra_delta_scale: torch.Tensor | None = None,
+    metar_delta_scale: torch.Tensor | None = None,
+    norm_profile: ObsNormProfile | None = None,
+    sat_loss_weight: float | None = None,
 ) -> dict[str, float]:
     model.eval()
     sums: dict[str, float] = {}
     n_b = 0
 
+    prof = norm_profile or get_norm_profile(DEFAULT_NORM_VERSION)
     cerra_t2m_idx = config.DYN_CHANNELS.index("t2m")
-    metar_t2m_std = float(METAR_STD[0])
+    metar_t2m_std = float(prof.metar_std[0])
 
     cerra_t2m_err_sum, cerra_t2m_cnt = 0.0, 0
     metar_t2m_err_sum, metar_t2m_cnt = 0.0, 0
@@ -111,6 +136,9 @@ def evaluate(
                 cerra_ch_weights=cerra_ch_weights,
                 use_residual=use_residual,
                 metar_drop_frac=0.0,
+                sat_loss_weight=sat_loss_weight,
+                cerra_delta_scale=cerra_delta_scale,
+                metar_delta_scale=metar_delta_scale,
             )
         for k, v in metrics.items():
             sums[k] = sums.get(k, 0.0) + v
@@ -134,6 +162,9 @@ def evaluate(
                     use_residual=use_residual,
                     seed=100 + bi,
                     landcover=(batch["landcover"].to(device) if "landcover" in batch else None),
+                    solar_2d=(batch["solar_2d"].to(device) if "solar_2d" in batch else None),
+                    cerra_delta_scale=cerra_delta_scale,
+                    metar_delta_scale=metar_delta_scale,
                 )
             gt_t2m = batch["grid_tgt"][:, cerra_t2m_idx].to(device)
             pr_t2m = pg[:, cerra_t2m_idx]
@@ -197,6 +228,13 @@ def main() -> None:
         default=0.0,
         help="Scale of METAR loss gradient flowing into DiT trunk (0.0=detached, 0.15=soft joint fine-tune, 1.0=full)",
     )
+    p.add_argument("--no-solar-2d", action="store_true", help="Disable 2D per-pixel TOA solar insolation embedding")
+    p.add_argument(
+        "--norm-version",
+        choices=["v4", "v3"],
+        default=DEFAULT_NORM_VERSION,
+        help="Normalization profile: 'v4' (delta_std_3h tendency norm + empirical Sat/Radar/METAR) or legacy 'v3'",
+    )
 
     # Training recipe
     p.add_argument("--epochs", type=int, default=30)
@@ -210,6 +248,12 @@ def main() -> None:
     p.add_argument("--weight-decay", type=float, default=1e-2)
     p.add_argument("--ema-decay", type=float, default=0.999)
     p.add_argument("--metar-drop-frac", type=float, default=0.15)
+    p.add_argument(
+        "--sat-loss-weight",
+        type=float,
+        default=-1.0,
+        help="SatWeave loss weight (<0 = auto: 1.2 for v4 tendency norm, 0.35 for legacy v3)",
+    )
     p.add_argument("--noise-rho", type=float, default=0.0)
     p.add_argument("--num-workers", type=int, default=8)
     p.add_argument("--prefetch-factor", type=int, default=1)
@@ -228,6 +272,7 @@ def main() -> None:
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
 
+    norm_profile = get_norm_profile(args.norm_version)
     train_ds = RegionalFlashMultimodalDataset(
         args.data_dir,
         split="train",
@@ -235,11 +280,21 @@ def main() -> None:
         random_crop=True,
         samples_per_epoch=args.train_samples_per_epoch,
         shard_reuse=args.shard_reuse,
+        norm_version=args.norm_version,
     )
     val_ds = RegionalFlashMultimodalDataset(
-        args.data_dir, split="val", patch_size=args.img_size, random_crop=True, samples_per_epoch=args.val_samples, seed=123
+        args.data_dir,
+        split="val",
+        patch_size=args.img_size,
+        random_crop=True,
+        samples_per_epoch=args.val_samples,
+        seed=123,
+        norm_version=args.norm_version,
     )
-    log.info("Loaded RegionalFlash dataset: %d train anchors, %d val anchors", len(train_ds.anchors), len(val_ds.anchors))
+    log.info(
+        "Loaded RegionalFlash dataset (norm=%s, tendency_norm=%s): %d train anchors, %d val anchors",
+        norm_profile.version, norm_profile.tendency_norm, len(train_ds.anchors), len(val_ds.anchors),
+    )
 
     mp_ctx = args.mp_context if (args.mp_context and args.num_workers > 0) else None
     train_loader = DataLoader(
@@ -267,6 +322,7 @@ def main() -> None:
     )
 
     c_landcover = int(train_ds.landcover.shape[0]) if train_ds.landcover is not None else 0
+    c_solar_2d = 0 if args.no_solar_2d else N_SOLAR_2D_CHANNELS
     model = RegionalFlashJiT3D(
         img_size=(args.img_size, args.img_size),
         patch_size=(1, args.patch_xy, args.patch_xy),
@@ -278,12 +334,13 @@ def main() -> None:
         metar_head_layers=args.metar_head_layers,
         metar_trunk_grad_scale=args.metar_trunk_grad_scale,
         c_landcover=c_landcover,
+        c_solar_2d=c_solar_2d,
     ).to(device)
 
     n_params = sum(p.numel() for p in model.parameters()) / 1e6
     log.info(
-        "RegionalFlashJiT3D: %.2fM params (img=%d, dim=%d, depth=%d, heads=%d, patch=(1,%d,%d), landcover=%d, metar_head=%s/%dL, metar_trunk_grad_scale=%.3f)",
-        n_params, args.img_size, args.embed_dim, args.depth, args.num_heads, args.patch_xy, args.patch_xy, c_landcover,
+        "RegionalFlashJiT3D: %.2fM params (img=%d, dim=%d, depth=%d, heads=%d, patch=(1,%d,%d), landcover=%d, solar_2d=%d, metar_head=%s/%dL, metar_trunk_grad_scale=%.3f)",
+        n_params, args.img_size, args.embed_dim, args.depth, args.num_heads, args.patch_xy, args.patch_xy, c_landcover, c_solar_2d,
         args.metar_head_type, args.metar_head_layers, model.metar_trunk_grad_scale,
     )
 
@@ -318,7 +375,21 @@ def main() -> None:
     log.info("Training dataset RNG seed=%d (val seed=123)", train_seed)
 
     train_model = torch.compile(model) if args.compile else model
-    cerra_ch_weights = build_cerra_channel_weights(args.data_dir, device)
+    cerra_ch_weights = build_cerra_channel_weights(args.data_dir, device, tendency_norm=norm_profile.tendency_norm)
+    cerra_delta_scale = (
+        torch.from_numpy(load_cerra_delta_scale(args.data_dir)).to(device)
+        if norm_profile.tendency_norm else None
+    )
+    metar_delta_scale = (
+        torch.from_numpy(norm_profile.metar_residual_scale).to(device)
+        if norm_profile.tendency_norm else None
+    )
+    sat_loss_weight = (
+        (1.2 if norm_profile.tendency_norm else 0.35)
+        if args.sat_loss_weight < 0
+        else float(args.sat_loss_weight)
+    )
+    log.info("Loss weights: cerra=1.00, sat=%.2f, radar=0.25, metar=1.00", sat_loss_weight)
     t2m_std = float(train_ds.cerra_std[config.DYN_CHANNELS.index("t2m"), 0, 0])
 
     grad_accum = max(1, int(args.grad_accum))
@@ -349,7 +420,10 @@ def main() -> None:
                     cerra_ch_weights=cerra_ch_weights,
                     use_residual=True,
                     metar_drop_frac=args.metar_drop_frac,
+                    sat_loss_weight=sat_loss_weight,
                     noise_rho=args.noise_rho,
+                    cerra_delta_scale=cerra_delta_scale,
+                    metar_delta_scale=metar_delta_scale,
                 )
 
             window_size = grad_accum if (step_i <= (n_batches // grad_accum) * grad_accum) else (n_batches % grad_accum)
@@ -375,7 +449,17 @@ def main() -> None:
                     avg["loss"], avg["loss_cerra"], avg["loss_sat"], avg["loss_radar"], avg["loss_metar"],
                 )
 
-        val_metrics = evaluate(ema_model, val_loader, device, cerra_ch_weights, t2m_std)
+        val_metrics = evaluate(
+            ema_model,
+            val_loader,
+            device,
+            cerra_ch_weights,
+            t2m_std,
+            cerra_delta_scale=cerra_delta_scale,
+            metar_delta_scale=metar_delta_scale,
+            norm_profile=norm_profile,
+            sat_loss_weight=sat_loss_weight,
+        )
         log.info(
             "Ep %02d DONE (%.1fs) | VAL loss=%.4f (cerra=%.4f sat=%.4f rad=%.4f metar=%.4f) | "
             "T2m MAE: CERRA=%.2f°C METAR=%.2f°C",

@@ -26,9 +26,13 @@ import torch
 import zarr
 
 from regionalflash import config as rf_config
-from regionalflash.dataset import RADAR_SCALE, SAT_MEAN, SAT_STD
-from regionalflash.flow import project_ar_feedback, sample_tiled_europe
-from regionalflash.model import RegionalFlashJiT3D, infer_metar_head_type
+from regionalflash.dataset import (
+    get_norm_profile,
+    load_cerra_delta_scale,
+    renormalize_obs_arrays,
+)
+from regionalflash.flow import default_tile_stride, project_ar_feedback, sample_tiled_europe
+from regionalflash.model import RegionalFlashJiT3D, infer_metar_head_type, infer_solar_2d_channels
 
 from .cog_writer import CerraToEpsg4326COGWriter
 from .config import Config, get_config
@@ -151,6 +155,8 @@ class RegionalFlashInferenceEngine:
             num_heads = int(m_cfg.get("num_heads", 16))
             lc_w = sd.get("landcover_embed.soft_emb.0.weight")
             c_landcover = int(m_cfg.get("c_landcover", int(lc_w.shape[1]) if lc_w is not None else 0))
+            c_solar_2d = int(m_cfg.get("c_solar_2d", infer_solar_2d_channels(sd)))
+            norm_version = str(m_cfg.get("norm_version", "v3"))
             metar_head_type = str(m_cfg.get("metar_head_type") or infer_metar_head_type(sd))
             metar_head_layers = int(m_cfg.get("metar_head_layers", 2))
         else:
@@ -159,6 +165,8 @@ class RegionalFlashInferenceEngine:
             sd = ckpt["ema"]
             lc_w = sd.get("landcover_embed.soft_emb.0.weight")
             c_landcover = int(lc_w.shape[1]) if lc_w is not None else 0
+            c_solar_2d = infer_solar_2d_channels(sd)
+            norm_version = str(c_args.get("norm_version", "v3"))
             self.tile_size = int(c_args.get("img_size", rf_config.PATCH_SIZE))
             patch_xy = int(c_args.get("patch_xy", 8))
             embed_dim = int(c_args.get("embed_dim", 1024))
@@ -167,7 +175,20 @@ class RegionalFlashInferenceEngine:
             metar_head_type = infer_metar_head_type(sd)
             metar_head_layers = int(c_args.get("metar_head_layers", 2))
 
-        self.stride = self.cfg.model.stride if self.cfg.model.stride > 0 else (3 * self.tile_size) // 4
+        self.norm_profile = get_norm_profile(norm_version)
+        self.cerra_delta_scale_t: Optional[torch.Tensor] = (
+            torch.from_numpy(load_cerra_delta_scale(self.assets_dir)).to(self.device)
+            if self.norm_profile.tendency_norm else None
+        )
+        self.metar_delta_scale_t: Optional[torch.Tensor] = (
+            torch.from_numpy(self.norm_profile.metar_residual_scale).to(self.device)
+            if self.norm_profile.tendency_norm else None
+        )
+        self.stride = (
+            self.cfg.model.stride
+            if self.cfg.model.stride > 0
+            else default_tile_stride(self.tile_size, patch_xy)
+        )
         self.model = RegionalFlashJiT3D(
             img_size=(self.tile_size, self.tile_size),
             patch_size=(1, patch_xy, patch_xy),
@@ -178,14 +199,17 @@ class RegionalFlashInferenceEngine:
             metar_head_type=metar_head_type,
             metar_head_layers=metar_head_layers,
             c_landcover=c_landcover,
+            c_solar_2d=c_solar_2d,
         ).to(self.device)
         self.model.load_state_dict(sd, strict=True)
         self.model.eval()
         if c_landcover == 0:
             self.landcover_t = None
         logger.info(
-            "Loaded RegionalFlashJiT3D from %s (tile=%d, stride=%d, landcover=%d, metar_head=%s, device=%s)",
-            model_path.name, self.tile_size, self.stride, c_landcover, metar_head_type, self.device,
+            "Loaded RegionalFlashJiT3D from %s (tile=%d, stride=%d, dither=%s/%dx, landcover=%d, solar_2d=%d, norm=%s, metar_head=%s, device=%s)",
+            model_path.name, self.tile_size, self.stride,
+            self.cfg.model.patch_dither, self.cfg.model.final_step_shifts,
+            c_landcover, c_solar_2d, self.norm_profile.version, metar_head_type, self.device,
         )
 
     def _export_step_cogs(
@@ -210,8 +234,8 @@ class RegionalFlashInferenceEngine:
         u10_ms = pred_grid_np[u10_i] * self.cerra_std[u10_i] + self.cerra_mean[u10_i]
         v10_ms = pred_grid_np[v10_i] * self.cerra_std[v10_i] + self.cerra_mean[v10_i]
         wind_ms = np.sqrt(u10_ms**2 + v10_ms**2)
-        ir11_c = pred_grid_np[ir11_i] * float(SAT_STD[8]) + float(SAT_MEAN[8])
-        radar_dbz = np.clip(pred_grid_np[rad_i] * RADAR_SCALE, 0.0, 75.0)
+        ir11_c = self.norm_profile.denormalize_sat(pred_grid_np[ir11_i], band_idx=8)
+        radar_dbz = self.norm_profile.denormalize_radar(pred_grid_np[rad_i])
 
         cerra_tag = cerra_valid_utc.strftime("%Y%m%d%H%M")
         obs_tag = obs_valid_utc.strftime("%Y%m%d%H%M")
@@ -300,6 +324,18 @@ class RegionalFlashInferenceEngine:
             t0_utc = pd.Timestamp(str(hf.attrs["t0_utc"]))
             sensor_utc = pd.Timestamp(str(hf.attrs["sensor_utc"]))
             input_meta = json.loads(str(hf.attrs.get("meta_json", "{}")))
+            h5_norm_version = str(hf.attrs.get("norm_version", "v3"))
+
+        h5_profile = get_norm_profile(h5_norm_version)
+        if h5_profile.version != self.norm_profile.version:
+            logger.info(
+                "Converting input H5 observations from norm=%s -> model norm=%s",
+                h5_profile.version, self.norm_profile.version,
+            )
+            sat_norm, radar_norm, metar_norm = renormalize_obs_arrays(
+                sat_norm, sat_mask_ctx, radar_norm, radar_mask, metar_norm, metar_mask,
+                h5_profile, self.norm_profile,
+            )
 
         t0_utc = t0_utc.tz_localize("UTC") if t0_utc.tzinfo is None else t0_utc.tz_convert("UTC")
         sensor_utc = sensor_utc.tz_localize("UTC") if sensor_utc.tzinfo is None else sensor_utc.tz_convert("UTC")
@@ -369,6 +405,10 @@ class RegionalFlashInferenceEngine:
                         radar_mask_tgt_full=rm_cur,
                         solver=self.cfg.model.solver,
                         t_power=self.cfg.model.t_power,
+                        patch_dither=self.cfg.model.patch_dither,
+                        final_step_shifts=self.cfg.model.final_step_shifts,
+                        cerra_delta_scale=self.cerra_delta_scale_t,
+                        metar_delta_scale=self.metar_delta_scale_t,
                     )
 
                 pred_g_f = pred_g.float()
@@ -391,7 +431,9 @@ class RegionalFlashInferenceEngine:
                 )
 
                 sm_cur = sm_tgt
-                cur_g, cur_m = project_ar_feedback(pred_g_f, pred_m_f, sm_cur, rm_cur, cur_mm)
+                cur_g, cur_m = project_ar_feedback(
+                    pred_g_f, pred_m_f, sm_cur, rm_cur, cur_mm, norm_profile=self.norm_profile,
+                )
                 logger.info("GPU rollout step %d/%d (+%02dh) done", step + 1, lead_steps, lead_h)
 
             if self.device.type == "cuda":
@@ -411,6 +453,9 @@ class RegionalFlashInferenceEngine:
             "t_power": self.cfg.model.t_power,
             "tile_size": self.tile_size,
             "stride": self.stride,
+            "patch_dither": self.cfg.model.patch_dither,
+            "final_step_shifts": self.cfg.model.final_step_shifts,
+            "norm_version": self.norm_profile.version,
             "cog_grid": {
                 "crs": self.cog_writer.crs,
                 "lon_min": self.cog_writer.lon_min,
