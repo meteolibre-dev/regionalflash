@@ -192,6 +192,7 @@ def trainer_step(
     cerra_delta_scale: torch.Tensor | None = None,
     metar_delta_scale: torch.Tensor | None = None,
     fv_lambda: float = 0.0,
+    fv_cerra_scale: float = 0.0,
     fv_alpha: float = 10.0,
     fv_scale: float = 0.4,
     compute_freq_metrics: bool = False,
@@ -331,13 +332,19 @@ def trainer_step(
     rad_m = rad_m_tgt.float()
     loss_radar = (rad_err * rad_m).sum() / rad_m.sum().clamp(min=1.0)
 
-    # 3b. Focal Log-Frequency Loss (arXiv:2609.02748) on dense grid modalities (CERRA + Sat + Radar)
+    # 3b. Focal Log-Frequency Loss (arXiv:2609.02748) on broadband obs (Sat + Radar),
+    # optionally scaled on CERRA via `fv_cerra_scale` (default 0.0: smooth 100-200 hPa
+    # CERRA fields have 96-98% low-freq energy and converge ~3x faster under pure v-loss).
     lam = max(0.0, min(1.0, float(fv_lambda)))
-    if lam > 0.0 or compute_freq_metrics:
+    lam_c = lam * max(0.0, min(1.0, float(fv_cerra_scale)))
+    if lam_c > 0.0 or compute_freq_metrics:
         f_cerra = _focal_log_freq_loss(
             pred_cerra, tgt_cerra, w_t,
             mask=None, ch_weights=cerra_ch_weights, alpha=fv_alpha, scale=fv_scale,
         )
+    else:
+        f_cerra = loss_cerra.new_zeros(())
+    if lam > 0.0 or compute_freq_metrics:
         f_sat = _focal_log_freq_loss(
             pred_sat, tgt_sat, w_t,
             mask=sat_m, ch_weights=None, alpha=fv_alpha, scale=fv_scale,
@@ -347,7 +354,6 @@ def trainer_step(
             mask=rad_m, ch_weights=None, alpha=fv_alpha, scale=fv_scale,
         )
     else:
-        f_cerra = loss_cerra.new_zeros(())
         f_sat = loss_sat.new_zeros(())
         f_radar = loss_radar.new_zeros(())
 
@@ -365,13 +371,14 @@ def trainer_step(
         loss_metar = (met_err * met_m).sum() / met_m.sum().clamp(min=1.0)
 
     eff_sat_w = (1.2 if cerra_delta_scale is not None else 0.35) if sat_loss_weight is None else float(sat_loss_weight)
-    v_grid = loss_cerra + eff_sat_w * loss_sat + radar_loss_weight * loss_radar
+    cerra_loss = ((1.0 - lam_c) * loss_cerra + lam_c * f_cerra) if lam_c > 0.0 else loss_cerra
+    sat_rad_v = eff_sat_w * loss_sat + radar_loss_weight * loss_radar
     if lam > 0.0:
-        f_grid = f_cerra + eff_sat_w * f_sat + radar_loss_weight * f_radar
-        grid_loss = (1.0 - lam) * v_grid + lam * f_grid
+        sat_rad_f = eff_sat_w * f_sat + radar_loss_weight * f_radar
+        sat_rad_loss = (1.0 - lam) * sat_rad_v + lam * sat_rad_f
     else:
-        grid_loss = v_grid
-    total_loss = grid_loss + metar_loss_weight * loss_metar
+        sat_rad_loss = sat_rad_v
+    total_loss = cerra_loss + sat_rad_loss + metar_loss_weight * loss_metar
 
     metrics = {
         "loss": float(total_loss.detach().item()),

@@ -298,6 +298,7 @@ def main() -> None:
     # v5 Focal Log-Frequency Loss (arXiv:2609.02748) & Resolution-Shifted Logit-Normal Time Sampling
     p.add_argument("--fv-lambda-start", type=float, default=0.0, help="Initial fv-loss frequency weight lambda (e.g. 0.85 for Stage 1)")
     p.add_argument("--fv-lambda-end", type=float, default=0.0, help="Final fv-loss frequency weight lambda (e.g. 0.15 for Stage 1)")
+    p.add_argument("--fv-cerra-scale", type=float, default=0.0, help="Multiplier on fv_lambda for CERRA (0.0 = pure v-loss on CERRA, full fv-loss on Sat+Radar)")
     p.add_argument("--fv-midpoint", type=float, default=0.50, help="Sigmoid transition midpoint in [0, 1] for fv-loss schedule")
     p.add_argument("--fv-steepness", type=float, default=8.0, help="Sigmoid transition steepness for fv-loss schedule")
     p.add_argument("--fv-alpha", type=float, default=10.0, help="Log compression factor in log1p(alpha * e) for f-loss")
@@ -457,8 +458,8 @@ def main() -> None:
 
     fv_enabled = (args.fv_lambda_start > 0.0) or (args.fv_lambda_end > 0.0)
     log.info(
-        "v5 Objective: fv_loss=%s (lambda=%.2f->%.2f mid=%.2f k=%.1f alpha=%.1f scale=%.2f) | time_sampler=%s (mu=%.2f sigma=%.2f uni_mix=%.2f)",
-        fv_enabled, args.fv_lambda_start, args.fv_lambda_end, args.fv_midpoint, args.fv_steepness,
+        "v5 Objective: fv_loss=%s (lambda=%.2f->%.2f cerra_scale=%.2f mid=%.2f k=%.1f alpha=%.1f scale=%.2f) | time_sampler=%s (mu=%.2f sigma=%.2f uni_mix=%.2f)",
+        fv_enabled, args.fv_lambda_start, args.fv_lambda_end, args.fv_cerra_scale, args.fv_midpoint, args.fv_steepness,
         args.fv_alpha, args.fv_scale, args.time_sampler, args.logit_mean, args.logit_std, args.uniform_t_mix,
     )
 
@@ -498,6 +499,7 @@ def main() -> None:
                     cerra_delta_scale=cerra_delta_scale,
                     metar_delta_scale=metar_delta_scale,
                     fv_lambda=fv_lam,
+                    fv_cerra_scale=args.fv_cerra_scale,
                     fv_alpha=args.fv_alpha,
                     fv_scale=args.fv_scale,
                     time_sampler=args.time_sampler,
