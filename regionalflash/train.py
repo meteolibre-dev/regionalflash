@@ -98,6 +98,27 @@ def update_ema(ema_model: torch.nn.Module, model: torch.nn.Module, decay: float)
         p_ema.lerp_(p.detach(), 1.0 - decay)
 
 
+def compute_fv_lambda(
+    step: int,
+    total_steps: int,
+    lam_start: float,
+    lam_end: float,
+    midpoint: float = 0.50,
+    steepness: float = 8.0,
+) -> float:
+    """Smooth sigmoid decay from `lam_start` (early frequency focus) to `lam_end` (late pixel refinement)."""
+    if lam_start <= 0.0 and lam_end <= 0.0:
+        return 0.0
+    if abs(lam_start - lam_end) < 1e-9 or total_steps <= 1:
+        return float(lam_start)
+    prog = min(max(float(step) / float(max(total_steps - 1, 1)), 0.0), 1.0)
+    s0 = 1.0 / (1.0 + math.exp(-steepness * midpoint))
+    s1 = 1.0 / (1.0 + math.exp(steepness * (1.0 - midpoint)))
+    s = 1.0 / (1.0 + math.exp(steepness * (prog - midpoint)))
+    frac = (s - s1) / max(s0 - s1, 1e-8)
+    return float(lam_end + (lam_start - lam_end) * min(max(frac, 0.0), 1.0))
+
+
 @torch.no_grad()
 def evaluate(
     model: torch.nn.Module,
@@ -113,6 +134,9 @@ def evaluate(
     metar_delta_scale: torch.Tensor | None = None,
     norm_profile: ObsNormProfile | None = None,
     sat_loss_weight: float | None = None,
+    compute_freq_metrics: bool = False,
+    fv_alpha: float = 10.0,
+    fv_scale: float = 0.4,
 ) -> dict[str, float]:
     model.eval()
     sums: dict[str, float] = {}
@@ -121,9 +145,12 @@ def evaluate(
     prof = norm_profile or get_norm_profile(DEFAULT_NORM_VERSION)
     cerra_t2m_idx = config.DYN_CHANNELS.index("t2m")
     metar_t2m_std = float(prof.metar_std[0])
+    ir11_idx = config.N_DYN_CHANNELS + 8
+    ir11_std = float(prof.sat_std[8])
 
     cerra_t2m_err_sum, cerra_t2m_cnt = 0.0, 0
     metar_t2m_err_sum, metar_t2m_cnt = 0.0, 0
+    ir11_err_sum, ir11_cnt = 0.0, 0
 
     for bi, batch in enumerate(val_loader):
         if max_batches > 0 and bi >= max_batches:
@@ -139,12 +166,17 @@ def evaluate(
                 sat_loss_weight=sat_loss_weight,
                 cerra_delta_scale=cerra_delta_scale,
                 metar_delta_scale=metar_delta_scale,
+                fv_lambda=0.0,
+                fv_alpha=fv_alpha,
+                fv_scale=fv_scale,
+                compute_freq_metrics=compute_freq_metrics,
+                time_sampler="uniform",
             )
         for k, v in metrics.items():
             sums[k] = sums.get(k, 0.0) + v
         n_b += 1
 
-        # Run actual ODE sampling on first `sample_batches` to measure physical T2m MAE (degC)
+        # Run actual ODE sampling on first `sample_batches` to measure physical T2m & IR11 MAE (degC)
         if bi < sample_batches:
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
                 pg, pm = sample_next_step(
@@ -178,11 +210,20 @@ def evaluate(
                 metar_t2m_err_sum += float((pr_m - gt_m).abs().sum().item()) * metar_t2m_std
                 metar_t2m_cnt += int(mm.sum().item())
 
+            sm = batch["sat_mask_tgt"][:, 0].to(device) > 0.5
+            if sm.any():
+                gt_ir = batch["grid_tgt"][:, ir11_idx].to(device)[sm]
+                pr_ir = pg[:, ir11_idx][sm]
+                ir11_err_sum += float((pr_ir - gt_ir).abs().sum().item()) * ir11_std
+                ir11_cnt += int(sm.sum().item())
+
     out = {k: v / max(n_b, 1) for k, v in sums.items()}
     if cerra_t2m_cnt > 0:
         out["val_cerra_t2m_mae_c"] = cerra_t2m_err_sum / cerra_t2m_cnt
     if metar_t2m_cnt > 0:
         out["val_metar_t2m_mae_c"] = metar_t2m_err_sum / metar_t2m_cnt
+    if ir11_cnt > 0:
+        out["val_ir11_mae_c"] = ir11_err_sum / ir11_cnt
     model.train()
     return out
 
@@ -254,6 +295,22 @@ def main() -> None:
         default=-1.0,
         help="SatWeave loss weight (<0 = auto: 1.2 for v4 tendency norm, 0.35 for legacy v3)",
     )
+    # v5 Focal Log-Frequency Loss (arXiv:2609.02748) & Resolution-Shifted Logit-Normal Time Sampling
+    p.add_argument("--fv-lambda-start", type=float, default=0.0, help="Initial fv-loss frequency weight lambda (e.g. 0.85 for Stage 1)")
+    p.add_argument("--fv-lambda-end", type=float, default=0.0, help="Final fv-loss frequency weight lambda (e.g. 0.15 for Stage 1)")
+    p.add_argument("--fv-midpoint", type=float, default=0.50, help="Sigmoid transition midpoint in [0, 1] for fv-loss schedule")
+    p.add_argument("--fv-steepness", type=float, default=8.0, help="Sigmoid transition steepness for fv-loss schedule")
+    p.add_argument("--fv-alpha", type=float, default=10.0, help="Log compression factor in log1p(alpha * e) for f-loss")
+    p.add_argument("--fv-scale", type=float, default=0.4, help="Gradient-matched scaling factor for f-loss vs pixel v-loss")
+    p.add_argument(
+        "--time-sampler",
+        choices=["uniform", "logit_normal"],
+        default="uniform",
+        help="Flow time sampler: 'uniform' (v3/v4) or resolution-shifted 'logit_normal' (v5)",
+    )
+    p.add_argument("--logit-mean", type=float, default=0.0, help="Logit-normal mean (t=0 data, t=1 noise; higher shifts toward generative t)")
+    p.add_argument("--logit-std", type=float, default=1.0, help="Logit-normal std")
+    p.add_argument("--uniform-t-mix", type=float, default=0.10, help="Fraction of stratified uniform t mixed into logit-normal sampling")
     p.add_argument("--noise-rho", type=float, default=0.0)
     p.add_argument("--num-workers", type=int, default=8)
     p.add_argument("--prefetch-factor", type=int, default=1)
@@ -398,6 +455,13 @@ def main() -> None:
     total_steps = args.epochs * opt_steps_per_epoch
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
+    fv_enabled = (args.fv_lambda_start > 0.0) or (args.fv_lambda_end > 0.0)
+    log.info(
+        "v5 Objective: fv_loss=%s (lambda=%.2f->%.2f mid=%.2f k=%.1f alpha=%.1f scale=%.2f) | time_sampler=%s (mu=%.2f sigma=%.2f uni_mix=%.2f)",
+        fv_enabled, args.fv_lambda_start, args.fv_lambda_end, args.fv_midpoint, args.fv_steepness,
+        args.fv_alpha, args.fv_scale, args.time_sampler, args.logit_mean, args.logit_std, args.uniform_t_mix,
+    )
+
     for epoch in range(start_epoch, args.epochs):
         train_model.train()
         t0_ep = time.time()
@@ -412,6 +476,15 @@ def main() -> None:
                 prog = (global_step - args.warmup_steps) / max(total_steps - args.warmup_steps, 1)
                 lr = args.min_lr + 0.5 * (args.lr - args.min_lr) * (1.0 + math.cos(math.pi * min(prog, 1.0)))
 
+            fv_lam = compute_fv_lambda(
+                global_step,
+                total_steps,
+                args.fv_lambda_start,
+                args.fv_lambda_end,
+                midpoint=args.fv_midpoint,
+                steepness=args.fv_steepness,
+            )
+
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
                 loss, metrics = trainer_step(
                     train_model,
@@ -424,6 +497,13 @@ def main() -> None:
                     noise_rho=args.noise_rho,
                     cerra_delta_scale=cerra_delta_scale,
                     metar_delta_scale=metar_delta_scale,
+                    fv_lambda=fv_lam,
+                    fv_alpha=args.fv_alpha,
+                    fv_scale=args.fv_scale,
+                    time_sampler=args.time_sampler,
+                    logit_mean=args.logit_mean,
+                    logit_std=args.logit_std,
+                    uniform_t_mix=args.uniform_t_mix,
                 )
 
             window_size = grad_accum if (step_i <= (n_batches // grad_accum) * grad_accum) else (n_batches % grad_accum)
@@ -443,9 +523,10 @@ def main() -> None:
 
             if step_i in (1, 10) or step_i % 50 == 0 or step_i == n_batches:
                 avg = {k: v / step_i for k, v in running.items()}
+                fv_str = f" lam={fv_lam:.2f} fc={avg['f_cerra']:.3f} fs={avg['f_sat']:.3f}" if fv_enabled else ""
                 log.info(
-                    "Ep %02d [%d/%d] lr=%.2e | loss=%.4f (cerra=%.4f sat=%.4f rad=%.4f metar=%.4f)",
-                    epoch + 1, step_i, n_batches, lr,
+                    "Ep %02d [%d/%d] lr=%.2e%s | loss=%.4f (cerra=%.4f sat=%.4f rad=%.4f metar=%.4f)",
+                    epoch + 1, step_i, n_batches, lr, fv_str,
                     avg["loss"], avg["loss_cerra"], avg["loss_sat"], avg["loss_radar"], avg["loss_metar"],
                 )
 
@@ -459,10 +540,14 @@ def main() -> None:
             metar_delta_scale=metar_delta_scale,
             norm_profile=norm_profile,
             sat_loss_weight=sat_loss_weight,
+            compute_freq_metrics=fv_enabled,
+            fv_alpha=args.fv_alpha,
+            fv_scale=args.fv_scale,
         )
+        vfv_str = f" fc={val_metrics['f_cerra']:.3f} fs={val_metrics['f_sat']:.3f}" if fv_enabled else ""
         log.info(
-            "Ep %02d DONE (%.1fs) | VAL loss=%.4f (cerra=%.4f sat=%.4f rad=%.4f metar=%.4f) | "
-            "T2m MAE: CERRA=%.2f°C METAR=%.2f°C",
+            "Ep %02d DONE (%.1fs) | VAL loss=%.4f (cerra=%.4f sat=%.4f rad=%.4f metar=%.4f%s) | "
+            "MAE: CERRA=%.2f°C METAR=%.2f°C IR11=%.2f°C",
             epoch + 1,
             time.time() - t0_ep,
             val_metrics["loss"],
@@ -470,8 +555,10 @@ def main() -> None:
             val_metrics["loss_sat"],
             val_metrics["loss_radar"],
             val_metrics["loss_metar"],
+            vfv_str,
             val_metrics.get("val_cerra_t2m_mae_c", float("nan")),
             val_metrics.get("val_metar_t2m_mae_c", float("nan")),
+            val_metrics.get("val_ir11_mae_c", float("nan")),
         )
 
         ckpt = {
