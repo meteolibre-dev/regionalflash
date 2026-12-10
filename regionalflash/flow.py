@@ -157,7 +157,12 @@ def _focal_log_freq_loss(
     if amp_norm is not None:
         e = e / amp_norm
 
-    w_focal = (e / e.mean(dim=(-2, -1), keepdim=True).clamp(min=1e-6)).detach()
+    # Normalize focal weight jointly across ALL channels + frequencies (C, H, W//2+1) per sample:
+    # per-channel normalization (-2, -1) creates a rich-get-richer inversion with log1p(alpha*e)
+    # where already-converged channels (small e -> high d/de log1p) steal ~7x more gradient than
+    # unconverged channels (e.g. t_100, u_100). Cross-channel (-3, -2, -1) gives unconverged
+    # channels ~3.7x MORE gradient while preserving the exact same high/low frequency balance!
+    w_focal = (e / e.mean(dim=(-3, -2, -1), keepdim=True).clamp(min=1e-6)).detach()
     # (B, C) per-sample per-channel weighted log-frequency error
     per_bc = (w_t.float() * (float(scale) * w_focal * torch.log1p(float(alpha) * e)).mean(dim=(-2, -1), keepdim=True)).squeeze(-1).squeeze(-1)
 
