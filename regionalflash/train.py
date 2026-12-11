@@ -271,6 +271,12 @@ def main() -> None:
     )
     p.add_argument("--no-solar-2d", action="store_true", help="Disable 2D per-pixel TOA solar insolation embedding")
     p.add_argument(
+        "--air-attn-heads",
+        type=int,
+        default=1,
+        help="Vertical attention pooling heads over L=10 pressure levels (1=legacy softmax, 8=multi-head + 0.25/L floor)",
+    )
+    p.add_argument(
         "--norm-version",
         choices=["v4", "v3"],
         default=DEFAULT_NORM_VERSION,
@@ -393,12 +399,13 @@ def main() -> None:
         metar_trunk_grad_scale=args.metar_trunk_grad_scale,
         c_landcover=c_landcover,
         c_solar_2d=c_solar_2d,
+        air_attn_heads=args.air_attn_heads,
     ).to(device)
 
     n_params = sum(p.numel() for p in model.parameters()) / 1e6
     log.info(
-        "RegionalFlashJiT3D: %.2fM params (img=%d, dim=%d, depth=%d, heads=%d, patch=(1,%d,%d), landcover=%d, solar_2d=%d, metar_head=%s/%dL, metar_trunk_grad_scale=%.3f)",
-        n_params, args.img_size, args.embed_dim, args.depth, args.num_heads, args.patch_xy, args.patch_xy, c_landcover, c_solar_2d,
+        "RegionalFlashJiT3D: %.2fM params (img=%d, dim=%d, depth=%d, heads=%d, air_heads=%d, patch=(1,%d,%d), landcover=%d, solar_2d=%d, metar_head=%s/%dL, metar_trunk_grad_scale=%.3f)",
+        n_params, args.img_size, args.embed_dim, args.depth, args.num_heads, args.air_attn_heads, args.patch_xy, args.patch_xy, c_landcover, c_solar_2d,
         args.metar_head_type, args.metar_head_layers, model.metar_trunk_grad_scale,
     )
 

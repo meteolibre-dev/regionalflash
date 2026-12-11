@@ -17,7 +17,7 @@ import torch
 
 from regionalflash import config as rf_config
 from regionalflash.dataset import get_norm_profile
-from regionalflash.model import infer_metar_head_type, infer_solar_2d_channels
+from regionalflash.model import infer_air_attn_heads, infer_metar_head_type, infer_solar_2d_channels
 
 log = logging.getLogger("regionalflash.backend.export_weights")
 
@@ -38,6 +38,7 @@ def export_ema_safetensors(
     lc_w = ema_sd.get("landcover_embed.soft_emb.0.weight")
     c_landcover = int(lc_w.shape[1]) if lc_w is not None else 0
     c_solar_2d = infer_solar_2d_channels(ema_sd)
+    air_attn_heads = infer_air_attn_heads(ema_sd)
     norm_version = str(c_args.get("norm_version", "v3"))
     norm_prof = get_norm_profile(norm_version)
 
@@ -60,6 +61,7 @@ def export_ema_safetensors(
         "num_heads": int(c_args.get("num_heads", 16)),
         "c_landcover": c_landcover,
         "c_solar_2d": c_solar_2d,
+        "air_attn_heads": air_attn_heads,
         "norm_version": norm_prof.version,
         "tendency_norm": norm_prof.tendency_norm,
         "metar_head_type": infer_metar_head_type(ema_sd),

@@ -322,7 +322,7 @@ def main() -> None:
 
     import torch
     from .flow import default_tile_stride, project_ar_feedback, sample_tiled_europe
-    from .model import RegionalFlashJiT3D, infer_metar_head_type, infer_solar_2d_channels
+    from .model import RegionalFlashJiT3D, infer_air_attn_heads, infer_metar_head_type, infer_solar_2d_channels
 
     # 4. Load pretrained checkpoint
     ckpt_path = args.ckpt
@@ -337,6 +337,7 @@ def main() -> None:
     lc_w = ema_sd.get("landcover_embed.soft_emb.0.weight")
     c_landcover = int(lc_w.shape[1]) if lc_w is not None else 0
     c_solar_2d = infer_solar_2d_channels(ema_sd)
+    air_attn_heads = infer_air_attn_heads(ema_sd)
     norm_version = str(c_args.get("norm_version", "v3"))
     norm_profile = get_norm_profile(norm_version)
     ingest_profile = get_norm_profile(DEFAULT_NORM_VERSION)
@@ -359,6 +360,7 @@ def main() -> None:
         metar_head_layers=c_args.get("metar_head_layers", 2),
         c_landcover=c_landcover,
         c_solar_2d=c_solar_2d,
+        air_attn_heads=air_attn_heads,
     ).to(device)
     model.load_state_dict(ema_sd)
     model.eval()

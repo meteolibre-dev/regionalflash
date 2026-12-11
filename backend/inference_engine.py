@@ -32,7 +32,7 @@ from regionalflash.dataset import (
     renormalize_obs_arrays,
 )
 from regionalflash.flow import default_tile_stride, project_ar_feedback, sample_tiled_europe
-from regionalflash.model import RegionalFlashJiT3D, infer_metar_head_type, infer_solar_2d_channels
+from regionalflash.model import RegionalFlashJiT3D, infer_air_attn_heads, infer_metar_head_type, infer_solar_2d_channels
 
 from .cog_writer import CerraToEpsg4326COGWriter
 from .config import Config, get_config
@@ -156,6 +156,7 @@ class RegionalFlashInferenceEngine:
             lc_w = sd.get("landcover_embed.soft_emb.0.weight")
             c_landcover = int(m_cfg.get("c_landcover", int(lc_w.shape[1]) if lc_w is not None else 0))
             c_solar_2d = int(m_cfg.get("c_solar_2d", infer_solar_2d_channels(sd)))
+            air_attn_heads = int(m_cfg.get("air_attn_heads", infer_air_attn_heads(sd)))
             norm_version = str(m_cfg.get("norm_version", "v3"))
             metar_head_type = str(m_cfg.get("metar_head_type") or infer_metar_head_type(sd))
             metar_head_layers = int(m_cfg.get("metar_head_layers", 2))
@@ -166,6 +167,7 @@ class RegionalFlashInferenceEngine:
             lc_w = sd.get("landcover_embed.soft_emb.0.weight")
             c_landcover = int(lc_w.shape[1]) if lc_w is not None else 0
             c_solar_2d = infer_solar_2d_channels(sd)
+            air_attn_heads = infer_air_attn_heads(sd)
             norm_version = str(c_args.get("norm_version", "v3"))
             self.tile_size = int(c_args.get("img_size", rf_config.PATCH_SIZE))
             patch_xy = int(c_args.get("patch_xy", 8))
@@ -200,6 +202,7 @@ class RegionalFlashInferenceEngine:
             metar_head_layers=metar_head_layers,
             c_landcover=c_landcover,
             c_solar_2d=c_solar_2d,
+            air_attn_heads=air_attn_heads,
         ).to(self.device)
         self.model.load_state_dict(sd, strict=True)
         self.model.eval()

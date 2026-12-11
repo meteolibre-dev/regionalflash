@@ -31,7 +31,7 @@ from regionalflash.dataset import (
     load_cerra_delta_scale,
 )
 from regionalflash.flow import default_tile_stride, project_ar_feedback, sample_tiled_europe
-from regionalflash.model import RegionalFlashJiT3D, infer_metar_head_type, infer_solar_2d_channels
+from regionalflash.model import RegionalFlashJiT3D, infer_air_attn_heads, infer_metar_head_type, infer_solar_2d_channels
 
 log = logging.getLogger(__name__)
 
@@ -186,6 +186,7 @@ def main() -> None:
     lc_w = ema_sd.get("landcover_embed.soft_emb.0.weight")
     c_landcover = int(lc_w.shape[1]) if lc_w is not None else 0
     c_solar_2d = infer_solar_2d_channels(ema_sd)
+    air_attn_heads = infer_air_attn_heads(ema_sd)
     norm_version = str(c_args.get("norm_version", "v3"))
     norm_profile = get_norm_profile(norm_version)
     tile_size = int(c_args.get("img_size", config.PATCH_SIZE))
@@ -202,6 +203,7 @@ def main() -> None:
         metar_head_layers=c_args.get("metar_head_layers", 2),
         c_landcover=c_landcover,
         c_solar_2d=c_solar_2d,
+        air_attn_heads=air_attn_heads,
     ).to(device)
     model.load_state_dict(ema_sd)
     model.eval()

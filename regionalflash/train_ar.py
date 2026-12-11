@@ -64,7 +64,7 @@ from .flow import (
     sample_next_step,
     trainer_step,
 )
-from .model import RegionalFlashJiT3D, infer_metar_head_type, infer_solar_2d_channels
+from .model import RegionalFlashJiT3D, infer_air_attn_heads, infer_metar_head_type, infer_solar_2d_channels
 from .solar import N_SOLAR_2D_CHANNELS
 from .train import build_cerra_channel_weights, update_ema
 
@@ -747,6 +747,7 @@ def main() -> None:
     lc_w = ema_sd.get("landcover_embed.soft_emb.0.weight")
     c_landcover = int(lc_w.shape[1]) if lc_w is not None else 0
     ckpt_solar_2d = infer_solar_2d_channels(ema_sd)
+    air_attn_heads = infer_air_attn_heads(ema_sd)
     c_solar_2d = ckpt_solar_2d if ckpt_solar_2d > 0 else (N_SOLAR_2D_CHANNELS if args.add_solar_2d else 0)
     norm_version = str(c_args.get("norm_version", "v3"))
     norm_profile = get_norm_profile(norm_version)
@@ -806,6 +807,7 @@ def main() -> None:
         metar_head_layers=c_args.get("metar_head_layers", 2),
         c_landcover=c_landcover,
         c_solar_2d=c_solar_2d,
+        air_attn_heads=air_attn_heads,
     ).to(device)
     strict_load = (ckpt_solar_2d == c_solar_2d)
     miss, unexp = model.load_state_dict(ema_sd, strict=strict_load)

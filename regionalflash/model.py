@@ -288,6 +288,7 @@ class AtmosphericPatchEmbed(nn.Module):
         embed_dim: int,
         pressure_levels: list[int] | None = None,
         sat_wavelengths_nm: list[float] | None = None,
+        air_attn_heads: int = 1,
     ):
         super().__init__()
         self.patch_size = patch_size
@@ -300,13 +301,17 @@ class AtmosphericPatchEmbed(nn.Module):
 
         d_air = embed_dim // 2
         d_sub = embed_dim // 4
+        self.air_attn_heads = int(air_attn_heads)
+        assert d_air % self.air_attn_heads == 0, f"d_air={d_air} not divisible by air_attn_heads={self.air_attn_heads}"
 
         # --- 1. 3D Upper-Air: (5 vars, L=10, H, W) -> vertical-spatial Conv3d + log-pressure emb ---
         self.air_conv3d = nn.Conv3d(5, d_air, kernel_size=(3, ph, pw), stride=(1, ph, pw), padding=(1, 0, 0))
         self.register_buffer("level_emb", _sinusoidal_1d_emb([float(p) for p in self.levels], d_air), persistent=False)
         self.level_proj = nn.Linear(d_air, d_air)
-        # Learned vertical attention pooling over L=10 pressure levels -> 1 rich column vector
-        self.air_attn_score = nn.Linear(d_air, 1)
+        # Learned vertical attention pooling over L=10 pressure levels -> 1 rich column vector.
+        # air_attn_heads==1 preserves legacy single-head softmax; >1 uses multi-head + 0.25/L floor
+        # so every pressure level stays alive and heads specialize across vertical atmospheric layers.
+        self.air_attn_score = nn.Linear(d_air, self.air_attn_heads)
         self.air_out = nn.Linear(d_air, d_air)
 
         # --- 2. Shared Physical Variable-Family Embeddings (Surface CERRA + METAR) ---
@@ -398,8 +403,16 @@ class AtmosphericPatchEmbed(nn.Module):
         air_tok = air_feat.reshape(BT, d_air, L, N).permute(0, 3, 2, 1)  # (BT, N, L, d_air)
         lvl_e = self.level_proj(self.level_emb.to(air_tok.dtype))        # (L, d_air)
         air_tok = air_tok + lvl_e.view(1, 1, L, d_air)
-        attn_w = torch.softmax(self.air_attn_score(air_tok), dim=2)      # (BT, N, L, 1)
-        tok_air = self.air_out((air_tok * attn_w).sum(dim=2))            # (BT, N, d_air)
+        if self.air_attn_heads == 1:
+            attn_w = torch.softmax(self.air_attn_score(air_tok), dim=2)  # (BT, N, L, 1)
+            air_pooled = (air_tok * attn_w).sum(dim=2)                   # (BT, N, d_air)
+        else:
+            H_v = self.air_attn_heads
+            Dh = d_air // H_v
+            scores = self.air_attn_score(air_tok)                        # (BT, N, L, H_v)
+            attn_w = (0.25 / float(L)) + 0.75 * torch.softmax(scores, dim=2)
+            air_pooled = (air_tok.reshape(BT, N, L, H_v, Dh) * attn_w.unsqueeze(-1)).sum(dim=2).reshape(BT, N, d_air)
+        tok_air = self.air_out(air_pooled)                               # (BT, N, d_air)
 
         # 2. CERRA surface & METAR sharing physical variable-family embeddings (+ unique per-channel emb)
         sfc_emb = self.var_family_emb(self.sfc_var_ids) + self.sfc_ch_emb.weight
@@ -759,6 +772,12 @@ def infer_solar_2d_channels(state_dict: dict[str, torch.Tensor]) -> int:
     return int(w.shape[1]) if w is not None else 0
 
 
+def infer_air_attn_heads(state_dict: dict[str, torch.Tensor]) -> int:
+    """Detect the number of vertical attention pooling heads in `AtmosphericPatchEmbed.air_attn_score`."""
+    w = state_dict.get("patch_embed.air_attn_score.weight")
+    return int(w.shape[0]) if w is not None else 1
+
+
 # ==============================================================================
 # 4. Full RegionalFlash JiT-3D Model (T = 2: 1 Conditional + 1 Noisy Target)
 # ==============================================================================
@@ -800,12 +819,14 @@ class RegionalFlashJiT3D(nn.Module):
         metar_trunk_grad_scale: float | None = None,
         c_landcover: int = 0,
         c_solar_2d: int = 0,
+        air_attn_heads: int = 1,
     ):
         super().__init__()
         self.c_grid_out = c_grid_out
         self.c_metar_out = c_metar_out
         self.c_landcover = int(c_landcover)
         self.c_solar_2d = int(c_solar_2d)
+        self.air_attn_heads = int(air_attn_heads)
         self.c_in = c_grid_out + c_metar_out + c_cond_extra
         self.patch_size = patch_size
         self.embed_dim = embed_dim
@@ -826,7 +847,7 @@ class RegionalFlashJiT3D(nn.Module):
         self.tokens_per_frame = self.grid_h * self.grid_w
         seq_len = self.grid_t * self.tokens_per_frame
 
-        self.patch_embed = AtmosphericPatchEmbed(patch_size, embed_dim)
+        self.patch_embed = AtmosphericPatchEmbed(patch_size, embed_dim, air_attn_heads=self.air_attn_heads)
         self.landcover_embed = (
             LandCoverEmbed(c_landcover, patch_size, embed_dim, metar_head_dim)
             if c_landcover > 0 else None
