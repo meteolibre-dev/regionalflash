@@ -71,25 +71,31 @@ def build_cerra_channel_weights(
     data_dir: Path,
     device: torch.device,
     tendency_norm: bool = False,
+    t2m_weight: float = 1.0,
 ) -> torch.Tensor:
     """Per-channel CERRA loss weights (mean = 1).
 
-    When `tendency_norm=True` (v4), every CERRA residual target `x0` is already divided by
+    When `tendency_norm=True` (v4/v5), every CERRA residual target `x0` is already divided by
     `delta_std_3h / std` to exact unit variance, so uniform `1.0` weights balance all 57 channels
-    without clamping distortion. When `tendency_norm=False` (legacy v3), applies FastNet-style
-    inverse normalized 3h-tendency variance weights clipped to `[0.2, 5.0]`.
+    without clamping distortion. Optional `t2m_weight > 1.0` (e.g. 3.0) upweights surface `t2m`
+    (from 1.75% to ~5.1% of CERRA loss) and re-normalizes to mean 1.0.
     """
     if tendency_norm:
-        return torch.ones(config.N_DYN_CHANNELS, dtype=torch.float32, device=device)
-    stats = json.loads((data_dir / "norm_stats.json").read_text())
-    std = np.asarray(stats["std"], dtype=np.float64)
-    dstd = np.asarray(stats["delta_std_3h"], dtype=np.float64)
-    # Tendency std in normalized space
-    norm_dvar = np.maximum((dstd / np.maximum(std, 1e-6)) ** 2, 1e-3)
-    w = 1.0 / norm_dvar
-    w = np.clip(w / np.mean(w), 0.2, 5.0)
-    w = w / np.mean(w)
-    return torch.tensor(w, dtype=torch.float32, device=device)
+        w_t = torch.ones(config.N_DYN_CHANNELS, dtype=torch.float32, device=device)
+    else:
+        stats = json.loads((data_dir / "norm_stats.json").read_text())
+        std = np.asarray(stats["std"], dtype=np.float64)
+        dstd = np.asarray(stats["delta_std_3h"], dtype=np.float64)
+        # Tendency std in normalized space
+        norm_dvar = np.maximum((dstd / np.maximum(std, 1e-6)) ** 2, 1e-3)
+        w = 1.0 / norm_dvar
+        w = np.clip(w / np.mean(w), 0.2, 5.0)
+        w = w / np.mean(w)
+        w_t = torch.tensor(w, dtype=torch.float32, device=device)
+    if float(t2m_weight) != 1.0:
+        w_t[config.DYN_CHANNELS.index("t2m")] *= float(t2m_weight)
+        w_t = w_t / w_t.mean()
+    return w_t
 
 
 @torch.no_grad()
@@ -301,6 +307,12 @@ def main() -> None:
         default=-1.0,
         help="SatWeave loss weight (<0 = auto: 1.2 for v4 tendency norm, 0.35 for legacy v3)",
     )
+    p.add_argument(
+        "--t2m-loss-weight",
+        type=float,
+        default=1.0,
+        help="Relative multiplier on CERRA t2m channel weight (e.g. 3.0 -> ~5.1%% of CERRA loss, mean re-normalized to 1.0)",
+    )
     # v5 Focal Log-Frequency Loss (arXiv:2609.02748) & Resolution-Shifted Logit-Normal Time Sampling
     p.add_argument("--fv-lambda-start", type=float, default=0.0, help="Initial fv-loss frequency weight lambda (e.g. 0.85 for Stage 1)")
     p.add_argument("--fv-lambda-end", type=float, default=0.0, help="Final fv-loss frequency weight lambda (e.g. 0.15 for Stage 1)")
@@ -440,7 +452,9 @@ def main() -> None:
     log.info("Training dataset RNG seed=%d (val seed=123)", train_seed)
 
     train_model = torch.compile(model) if args.compile else model
-    cerra_ch_weights = build_cerra_channel_weights(args.data_dir, device, tendency_norm=norm_profile.tendency_norm)
+    cerra_ch_weights = build_cerra_channel_weights(
+        args.data_dir, device, tendency_norm=norm_profile.tendency_norm, t2m_weight=args.t2m_loss_weight,
+    )
     cerra_delta_scale = (
         torch.from_numpy(load_cerra_delta_scale(args.data_dir)).to(device)
         if norm_profile.tendency_norm else None
@@ -454,7 +468,7 @@ def main() -> None:
         if args.sat_loss_weight < 0
         else float(args.sat_loss_weight)
     )
-    log.info("Loss weights: cerra=1.00, sat=%.2f, radar=0.25, metar=1.00", sat_loss_weight)
+    log.info("Loss weights: cerra=1.00 (t2m_w=%.2f), sat=%.2f, radar=0.25, metar=1.00", args.t2m_loss_weight, sat_loss_weight)
     t2m_std = float(train_ds.cerra_std[config.DYN_CHANNELS.index("t2m"), 0, 0])
 
     grad_accum = max(1, int(args.grad_accum))
