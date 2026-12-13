@@ -97,29 +97,40 @@ def _sample_flow_time(
     logit_mean: float = 0.0,
     logit_std: float = 1.0,
     uniform_mix: float = 0.10,
+    pure_noise_t_prob: float = 0.0,
 ) -> torch.Tensor:
-    """Sample flow time `t in (0, 1)` where `t=0` is clean data and `t=1` is pure noise.
+    """Sample flow time `t in (0, 1]` where `t=0` is clean data and `t=1` is pure noise.
 
-    - 'uniform': stratified 32-bin uniform sampling (v3/v4 default).
+    - 'uniform': stratified 32-bin uniform sampling (v3/v4/v5.1 default).
     - 'logit_normal': SD3/Flux/JiT resolution-shifted logit-normal sampling
       `t = sigmoid(N(logit_mean, logit_std^2))` mixed with `uniform_mix` stratified
-      uniform samples so near-data ODE endpoints (t < 0.15) remain well-supervised.
+      uniform samples.
+    - `pure_noise_t_prob`: fraction of batch forced to exact `t = 1.0` (zero `x0` leakage
+      in `x_t`) so smooth synoptic CERRA fields (z500/msl/wind) are directly supervised on
+      pure-forecasting dynamics from `frame0` with no extrapolation cliff at ODE start.
     """
     n_bins = 32
     bin_size = 1.0 / n_bins
     bin_idx = torch.randperm(n_bins, device=device).repeat_interleave((B + n_bins - 1) // n_bins)[:B]
     t_uni = (bin_idx.float() + torch.rand(B, device=device)) * bin_size
-    t_uni = t_uni[torch.randperm(B, device=device)].clamp(0.005, 0.995)
+    t_uni = t_uni[torch.randperm(B, device=device)].clamp(0.005, 1.0)
     if time_sampler == "uniform":
-        return t_uni
-    if time_sampler == "logit_normal":
+        t = t_uni
+    elif time_sampler == "logit_normal":
         z = torch.randn(B, device=device) * float(logit_std) + float(logit_mean)
-        t_ln = torch.sigmoid(z).clamp(0.005, 0.995)
+        t_ln = torch.sigmoid(z).clamp(0.005, 1.0)
         if uniform_mix > 0.0:
             use_uni = torch.rand(B, device=device) < float(uniform_mix)
-            return torch.where(use_uni, t_uni, t_ln)
-        return t_ln
-    raise ValueError(f"Unknown time_sampler '{time_sampler}'. Expected 'uniform' or 'logit_normal'.")
+            t = torch.where(use_uni, t_uni, t_ln)
+        else:
+            t = t_ln
+    else:
+        raise ValueError(f"Unknown time_sampler '{time_sampler}'. Expected 'uniform' or 'logit_normal'.")
+
+    if pure_noise_t_prob > 0.0:
+        use_t1 = torch.rand(B, device=device) < float(pure_noise_t_prob)
+        t = torch.where(use_t1, torch.ones_like(t), t)
+    return t
 
 
 def _focal_log_freq_loss(
@@ -193,6 +204,7 @@ def trainer_step(
     metar_delta_scale: torch.Tensor | None = None,
     fv_lambda: float = 0.0,
     fv_cerra_scale: float = 0.0,
+    fv_radar_scale: float = 0.0,
     fv_alpha: float = 10.0,
     fv_scale: float = 0.4,
     compute_freq_metrics: bool = False,
@@ -200,6 +212,7 @@ def trainer_step(
     logit_mean: float = 0.0,
     logit_std: float = 1.0,
     uniform_t_mix: float = 0.10,
+    pure_noise_t_prob: float = 0.0,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """One JiT x-prediction Rectified Flow training step on a 2-frame batch.
 
@@ -268,7 +281,7 @@ def trainer_step(
         x0_grid = grid_tgt
         x0_metar = metar_tgt
 
-    # Sample flow time t in (0, 1): uniform (v3/v4) or resolution-shifted logit-normal (v5)
+    # Sample flow time t in (0, 1]: uniform (v3/v4/v5.1) or resolution-shifted logit-normal
     t = _sample_flow_time(
         B,
         device,
@@ -276,6 +289,7 @@ def trainer_step(
         logit_mean=logit_mean,
         logit_std=logit_std,
         uniform_mix=uniform_t_mix,
+        pure_noise_t_prob=pure_noise_t_prob,
     )
     t_4d = t.view(B, 1, 1, 1)
 
@@ -332,11 +346,13 @@ def trainer_step(
     rad_m = rad_m_tgt.float()
     loss_radar = (rad_err * rad_m).sum() / rad_m.sum().clamp(min=1.0)
 
-    # 3b. Focal Log-Frequency Loss (arXiv:2609.02748) on broadband obs (Sat + Radar),
-    # optionally scaled on CERRA via `fv_cerra_scale` (default 0.0: smooth 100-200 hPa
-    # CERRA fields have 96-98% low-freq energy and converge ~3x faster under pure v-loss).
+    # 3b. Focal Log-Frequency Loss (arXiv:2609.02748) on dense broadband SatWeave,
+    # optionally scaled on CERRA (`fv_cerra_scale`, default 0.0: smooth 100-200 hPa fields
+    # converge ~3x faster under pure v-loss) and OPERA Radar (`fv_radar_scale`, default 0.0:
+    # sub-linear log1p shrinks 95%-zero heavy-tailed radar toward median=0 dBZ).
     lam = max(0.0, min(1.0, float(fv_lambda)))
     lam_c = lam * max(0.0, min(1.0, float(fv_cerra_scale)))
+    lam_r = lam * max(0.0, min(1.0, float(fv_radar_scale)))
     if lam_c > 0.0 or compute_freq_metrics:
         f_cerra = _focal_log_freq_loss(
             pred_cerra, tgt_cerra, w_t,
@@ -349,12 +365,14 @@ def trainer_step(
             pred_sat, tgt_sat, w_t,
             mask=sat_m, ch_weights=None, alpha=fv_alpha, scale=fv_scale,
         )
+    else:
+        f_sat = loss_sat.new_zeros(())
+    if lam_r > 0.0 or compute_freq_metrics:
         f_radar = _focal_log_freq_loss(
             pred_rad, tgt_rad, w_t,
             mask=rad_m, ch_weights=None, alpha=fv_alpha, scale=fv_scale,
         )
     else:
-        f_sat = loss_sat.new_zeros(())
         f_radar = loss_radar.new_zeros(())
 
     # 4. METAR sparse airport loss (6 ch, station-count weighted)
@@ -372,13 +390,9 @@ def trainer_step(
 
     eff_sat_w = (1.2 if cerra_delta_scale is not None else 0.35) if sat_loss_weight is None else float(sat_loss_weight)
     cerra_loss = ((1.0 - lam_c) * loss_cerra + lam_c * f_cerra) if lam_c > 0.0 else loss_cerra
-    sat_rad_v = eff_sat_w * loss_sat + radar_loss_weight * loss_radar
-    if lam > 0.0:
-        sat_rad_f = eff_sat_w * f_sat + radar_loss_weight * f_radar
-        sat_rad_loss = (1.0 - lam) * sat_rad_v + lam * sat_rad_f
-    else:
-        sat_rad_loss = sat_rad_v
-    total_loss = cerra_loss + sat_rad_loss + metar_loss_weight * loss_metar
+    sat_loss = ((1.0 - lam) * loss_sat + lam * f_sat) if lam > 0.0 else loss_sat
+    radar_loss = ((1.0 - lam_r) * loss_radar + lam_r * f_radar) if lam_r > 0.0 else loss_radar
+    total_loss = cerra_loss + eff_sat_w * sat_loss + radar_loss_weight * radar_loss + metar_loss_weight * loss_metar
 
     metrics = {
         "loss": float(total_loss.detach().item()),

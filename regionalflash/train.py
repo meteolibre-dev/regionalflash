@@ -153,10 +153,13 @@ def evaluate(
     metar_t2m_std = float(prof.metar_std[0])
     ir11_idx = config.N_DYN_CHANNELS + 8
     ir11_std = float(prof.sat_std[8])
+    rad_idx = config.N_DYN_CHANNELS + 11
 
     cerra_t2m_err_sum, cerra_t2m_cnt = 0.0, 0
     metar_t2m_err_sum, metar_t2m_cnt = 0.0, 0
     ir11_err_sum, ir11_cnt = 0.0, 0
+    cerra57_sq_sum, cerra57_cnt = 0.0, 0
+    rad_pr_dbz_sum, rad_gt_dbz_sum, rad_cnt = 0.0, 0.0, 0
 
     for bi, batch in enumerate(val_loader):
         if max_batches > 0 and bi >= max_batches:
@@ -204,8 +207,13 @@ def evaluate(
                     cerra_delta_scale=cerra_delta_scale,
                     metar_delta_scale=metar_delta_scale,
                 )
-            gt_t2m = batch["grid_tgt"][:, cerra_t2m_idx].to(device)
-            pr_t2m = pg[:, cerra_t2m_idx]
+            gt_cerra = batch["grid_tgt"][:, : config.N_DYN_CHANNELS].to(device)
+            pr_cerra = pg[:, : config.N_DYN_CHANNELS]
+            cerra57_sq_sum += float((pr_cerra - gt_cerra).float().pow(2).sum().item())
+            cerra57_cnt += gt_cerra.numel()
+
+            gt_t2m = gt_cerra[:, cerra_t2m_idx]
+            pr_t2m = pr_cerra[:, cerra_t2m_idx]
             cerra_t2m_err_sum += float((pr_t2m - gt_t2m).abs().sum().item()) * t2m_std
             cerra_t2m_cnt += gt_t2m.numel()
 
@@ -223,13 +231,26 @@ def evaluate(
                 ir11_err_sum += float((pr_ir - gt_ir).abs().sum().item()) * ir11_std
                 ir11_cnt += int(sm.sum().item())
 
+            rm = batch["radar_mask_tgt"][:, 0].to(device) > 0.5
+            if rm.any():
+                gt_r = prof.denormalize_radar(batch["grid_tgt"][:, rad_idx].to(device)[rm].float().cpu().numpy())
+                pr_r = prof.denormalize_radar(pg[:, rad_idx][rm].float().cpu().numpy())
+                rad_gt_dbz_sum += float(gt_r.sum())
+                rad_pr_dbz_sum += float(pr_r.sum())
+                rad_cnt += int(rm.sum().item())
+
     out = {k: v / max(n_b, 1) for k, v in sums.items()}
+    if cerra57_cnt > 0:
+        out["val_cerra57_ode_rmse"] = math.sqrt(cerra57_sq_sum / cerra57_cnt)
     if cerra_t2m_cnt > 0:
         out["val_cerra_t2m_mae_c"] = cerra_t2m_err_sum / cerra_t2m_cnt
     if metar_t2m_cnt > 0:
         out["val_metar_t2m_mae_c"] = metar_t2m_err_sum / metar_t2m_cnt
     if ir11_cnt > 0:
         out["val_ir11_mae_c"] = ir11_err_sum / ir11_cnt
+    if rad_cnt > 0:
+        out["val_rad_pr_mean_dbz"] = rad_pr_dbz_sum / rad_cnt
+        out["val_rad_gt_mean_dbz"] = rad_gt_dbz_sum / rad_cnt
     model.train()
     return out
 
@@ -316,7 +337,8 @@ def main() -> None:
     # v5 Focal Log-Frequency Loss (arXiv:2609.02748) & Resolution-Shifted Logit-Normal Time Sampling
     p.add_argument("--fv-lambda-start", type=float, default=0.0, help="Initial fv-loss frequency weight lambda (e.g. 0.85 for Stage 1)")
     p.add_argument("--fv-lambda-end", type=float, default=0.0, help="Final fv-loss frequency weight lambda (e.g. 0.15 for Stage 1)")
-    p.add_argument("--fv-cerra-scale", type=float, default=0.0, help="Multiplier on fv_lambda for CERRA (0.0 = pure v-loss on CERRA, full fv-loss on Sat+Radar)")
+    p.add_argument("--fv-cerra-scale", type=float, default=0.0, help="Multiplier on fv_lambda for CERRA (0.0 = pure v-loss on CERRA)")
+    p.add_argument("--fv-radar-scale", type=float, default=0.0, help="Multiplier on fv_lambda for OPERA Radar (0.0 = pure v-loss on Radar, preserves convective mean)")
     p.add_argument("--fv-midpoint", type=float, default=0.50, help="Sigmoid transition midpoint in [0, 1] for fv-loss schedule")
     p.add_argument("--fv-steepness", type=float, default=8.0, help="Sigmoid transition steepness for fv-loss schedule")
     p.add_argument("--fv-alpha", type=float, default=10.0, help="Log compression factor in log1p(alpha * e) for f-loss")
@@ -325,11 +347,12 @@ def main() -> None:
         "--time-sampler",
         choices=["uniform", "logit_normal"],
         default="uniform",
-        help="Flow time sampler: 'uniform' (v3/v4) or resolution-shifted 'logit_normal' (v5)",
+        help="Flow time sampler: 'uniform' (v3/v4/v5.1) or resolution-shifted 'logit_normal'",
     )
     p.add_argument("--logit-mean", type=float, default=0.0, help="Logit-normal mean (t=0 data, t=1 noise; higher shifts toward generative t)")
     p.add_argument("--logit-std", type=float, default=1.0, help="Logit-normal std")
     p.add_argument("--uniform-t-mix", type=float, default=0.10, help="Fraction of stratified uniform t mixed into logit-normal sampling")
+    p.add_argument("--pure-noise-t-prob", type=float, default=0.0, help="Fraction of batch forced to exact t=1.0 (pure forecasting from frame0, zero x_t leakage)")
     p.add_argument("--noise-rho", type=float, default=0.0)
     p.add_argument("--num-workers", type=int, default=8)
     p.add_argument("--prefetch-factor", type=int, default=1)
@@ -479,9 +502,11 @@ def main() -> None:
 
     fv_enabled = (args.fv_lambda_start > 0.0) or (args.fv_lambda_end > 0.0)
     log.info(
-        "v5 Objective: fv_loss=%s (lambda=%.2f->%.2f cerra_scale=%.2f mid=%.2f k=%.1f alpha=%.1f scale=%.2f) | time_sampler=%s (mu=%.2f sigma=%.2f uni_mix=%.2f)",
-        fv_enabled, args.fv_lambda_start, args.fv_lambda_end, args.fv_cerra_scale, args.fv_midpoint, args.fv_steepness,
-        args.fv_alpha, args.fv_scale, args.time_sampler, args.logit_mean, args.logit_std, args.uniform_t_mix,
+        "v5 Objective: fv_loss=%s (lambda=%.2f->%.2f cerra_scale=%.2f radar_scale=%.2f mid=%.2f k=%.1f alpha=%.1f scale=%.2f) | "
+        "time_sampler=%s (mu=%.2f sigma=%.2f uni_mix=%.2f p_t1=%.2f)",
+        fv_enabled, args.fv_lambda_start, args.fv_lambda_end, args.fv_cerra_scale, args.fv_radar_scale,
+        args.fv_midpoint, args.fv_steepness, args.fv_alpha, args.fv_scale,
+        args.time_sampler, args.logit_mean, args.logit_std, args.uniform_t_mix, args.pure_noise_t_prob,
     )
 
     for epoch in range(start_epoch, args.epochs):
@@ -521,12 +546,14 @@ def main() -> None:
                     metar_delta_scale=metar_delta_scale,
                     fv_lambda=fv_lam,
                     fv_cerra_scale=args.fv_cerra_scale,
+                    fv_radar_scale=args.fv_radar_scale,
                     fv_alpha=args.fv_alpha,
                     fv_scale=args.fv_scale,
                     time_sampler=args.time_sampler,
                     logit_mean=args.logit_mean,
                     logit_std=args.logit_std,
                     uniform_t_mix=args.uniform_t_mix,
+                    pure_noise_t_prob=args.pure_noise_t_prob,
                 )
 
             window_size = grad_accum if (step_i <= (n_batches // grad_accum) * grad_accum) else (n_batches % grad_accum)
@@ -570,7 +597,7 @@ def main() -> None:
         vfv_str = f" fc={val_metrics['f_cerra']:.3f} fs={val_metrics['f_sat']:.3f}" if fv_enabled else ""
         log.info(
             "Ep %02d DONE (%.1fs) | VAL loss=%.4f (cerra=%.4f sat=%.4f rad=%.4f metar=%.4f%s) | "
-            "MAE: CERRA=%.2f°C METAR=%.2f°C IR11=%.2f°C",
+            "ODE: C57=%.3f T2m=%.2f°C METAR=%.2f°C IR11=%.2f°C Rad=%.2f/%.2fdBZ",
             epoch + 1,
             time.time() - t0_ep,
             val_metrics["loss"],
@@ -579,9 +606,12 @@ def main() -> None:
             val_metrics["loss_radar"],
             val_metrics["loss_metar"],
             vfv_str,
+            val_metrics.get("val_cerra57_ode_rmse", float("nan")),
             val_metrics.get("val_cerra_t2m_mae_c", float("nan")),
             val_metrics.get("val_metar_t2m_mae_c", float("nan")),
             val_metrics.get("val_ir11_mae_c", float("nan")),
+            val_metrics.get("val_rad_pr_mean_dbz", float("nan")),
+            val_metrics.get("val_rad_gt_mean_dbz", float("nan")),
         )
 
         ckpt = {
