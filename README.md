@@ -102,7 +102,7 @@ Training from scratch with **Focal Log-Frequency Loss (`fv-loss`)** fixed satell
 * **Fix (`v5.1`):**
   1. Use **`--time-sampler uniform`** on **`[0.005, 1.0]`** (remove the `0.995` upper clamp) + **`--pure-noise-t-prob 0.08`** (`8%` exact `t = 1.0` pure-forecasting batches every epoch, forcing true advection/dynamics from `frame0`).
   2. Log **physical ODE `C57 RMSE` and `Rad` mean dBZ (`pred / GT`)** every validation epoch alongside `T2m` and `IR11` — never trust single-step denoising loss alone.
-* **Verified impact (`v5.1` Stage 1 @ Ep 155):** Eliminated the `t = 1.0` cliff completely — `VAL cerra = 0.13` (`-43%` vs `v4`), `ODE CERRA T2m = 0.64°C` (matches `v4` even before `t2m_w = 2.5`), `ODE METAR = 1.28°C` (`-0.05°C` ahead of `v4`), `ODE IR11 = 5.04°C` (`-0.44°C` ahead of old `v5`), and `ODE Rad = 92%` of GT mean dBZ.
+* **Verified impact (`v5.1`):** Eliminated the `t = 1.0` cliff completely — Stage 1 finished at `VAL cerra = 0.1289` (`-43%` vs `v4`), `ODE CERRA T2m = 0.63°C`, `ODE METAR = 1.27°C`, `ODE IR11 = 5.02°C`, and `ODE Rad = 91%` of GT. On the unseen full-Europe 24h Cévenol rollout at only Stage 2 Ep 09 (`256²`), `v5.1` achieved an all-time-best **`IR11 = 7.84°C`** (beating `v4` `512²` final `8.25°C` and `v3` `512²` final `8.01°C`), **`Z500 = 1.97 dam`** (`-19%` vs `v4` `256²`), **`MSL = 1.76 hPa`** (`-20%`), and **`+18h` peak Cévennes Radar `CSI20 = 0.91`** (`0–24h Cév CSI20/35 = 0.55/0.18`).
 
 ### 3.7 ODE Samplers, Tiled Inference & Systems Throughput
 * **Heun-11 (`t_power = 1.0`, 21 NFEs):** Consistently sharper convective peaks (`CSI35: 0.07 → 0.10–0.20`) than `Euler-20` at comparable runtime (`~98s` per 24h pan-European rollout at `256²` tiles).
@@ -111,3 +111,36 @@ Training from scratch with **Focal Log-Frequency Loss (`fv-loss`)** fixed satell
   * `--shard-reuse` (`8 / 16 / 32` across `128 / 256 / 512`) reuses 16-step Zarr temporal chunks in RAM for a **`6–10×`** DataLoader speedup.
   * Disabling Linux Transparent Huge Pages (`PR_SET_THP_DISABLE`) eliminates multi-minute kernel `compact_stall` pauses when OS page cache coexists with large DataLoader workers.
   * Auto-offsetting the training crop RNG seed by `(img_size, start_epoch)` prevents replaying identical crops across stages and resumes.
+
+---
+
+## 4. Roadmap: RegionalFlash `v6` Preparation
+
+Building on `v5.1`'s proven `180M` backbone and drawing from Google DeepMind's **WeatherNext 2 / Functional Generative Network (FGN)** ([`arXiv:2506.10772`](https://arxiv.org/abs/2506.10772)), the planned **`v6`** architecture targets **`~20×` faster inference, calibrated pan-European probabilistic ensembles, and 5-day+ medium-range skill**:
+
+### 4.1 Keep from `v5.1` (Proven Foundations)
+* **`RegionalFlashJiT3D` regional 2D/3D backbone** (no icosahedral mesh needed on the quasi-equal-area `5.5 km` CERRA LCC grid): `8-head floored AtmosphericPatchEmbed`, `3D Axial RoPE`, `RMSNorm`, `SwiGLU`, `QK-Norm`, `ConvGRUMetarHead`, `Norm v4` 3h-tendency scaling + METAR `[-10, 10]` clamp, `2D TOA Solar` (`3` ch), `ESA WorldCover` (`7` ch), and progressive `128² → 256² → 512²` + Stage 4 soft-joint (`s = 0.15`) training.
+* **Arbitrary-domain tiling readiness:** replace bounded `[-1, 1]` `(lat, lon)` static channels with periodic spherical `sin/cos(lat, lon)` features so tiled inference generalizes cleanly if the domain is ever expanded.
+
+### 4.2 Core Paradigm Shift: 1-Step Functional Generative Network (FGN) + Fair CRPS
+* **Single-pass probabilistic generation (`1 NFE` vs `21 NFEs`):**
+  * Replace iterative `t_flow` + noisy target `x_t` with a compact **32-d global latent noise vector `z ~ N(0, I_32)`** modulating every `AdaLN-Zero` block (shared across all tiles of an ensemble member for zero tile seams).
+  * Pair `z` with a **low-resolution tile-consistent 2D spatial noise field** (sampled once on the full `1069 × 1069` canvas and cropped per tile) so independent `5.5 km` convective cells and cirrus streaks can vary locally across Europe without moving in lockstep.
+  * **Impact:** `~20×` speedup (`~5s` per 48h full-Europe member → **16–32 member live probabilistic ensembles** on 1× GPU for `>35 dBZ` storm probabilities, wind-power uncertainty bands, and `T2m` quantiles) and **100% elimination of the `t = 1.0` synoptic-leakage cliff** (no noisy `x_t` input to cheat from).
+* **Unbiased Ensemble Fair CRPS Loss (`M = 2–4` noise draws/sample):**
+  * Optimize $\text{CRPS}_{\text{fair}} = \frac{1}{M}\sum_i |X_i - y| - \frac{1}{2M(M-1)}\sum_{i \neq j} |X_i - X_j|$ across CERRA, OPERA Radar, SatWeave, and METAR.
+  * As a strictly proper scoring rule, Fair CRPS forces sharp `45–55 dBZ` convective radar cores and crisp cloud fields while staying probabilistically calibrated — avoiding both MSE blur and `log1p` zero-inflated radar shrinkage.
+  * Optionally retain a light **Sat-only ortho-FFT spectral term** (if needed) to preserve `v5.1`'s cirrus filament texture.
+* **Exact Multi-Step Autoregressive (AR) CRPS Fine-Tuning:**
+  * Because each 3h step is a single differentiable forward pass, Stage 5 AR fine-tuning can directly backpropagate ensemble Fair CRPS across **4–8 rollout steps (`+12h → +24h`)** without ODE unrolling.
+
+### 4.3 Two-Frame Historical Context `(t-3h, t) → t+3h`
+* Feed **two consecutive past states** (`t-3h` and `t`) into the 3D RoPE transformer (matching WeatherNext 2's 2-step conditioning) so the model directly observes cloud/radar optical-flow motion and surface pressure tendency (`dp/dt`), boosting `+3h → +12h` frontal timing and convective radar CSI.
+
+### 4.4 Global Lateral Boundary Conditions (LBCs) via WeatherNext 2
+* Keep the `1069 × 1069` (`5.5 km`) European tiled canvas (avoiding wasteful `5.5 km` tiling over the open North Atlantic) and add **coarse LBC conditioning** (a `32–64 px` relaxed boundary zone and/or coarse global guidance channels).
+* **Training:** simulate LBCs from coarsened CERRA borders + calibrated forecast-error noise augmentation across `2014–2022`.
+* **Live inference:** couple directly to open-weights **WeatherNext 2 (`weathernext-community/weathernext2`)** (or ICON-Global / IFS) 1-step global ensemble members — extending RegionalFlash from a `36–48h` standalone regional model to a **5-day+ `5.5 km` pan-European multimodal probabilistic downscaler**.
+
+### 4.5 Warm-Start / Distillation Shortcut
+* Rather than training `v6` completely cold, warm-start the FGN trunk from the converged **`v5.1` Stage 4 (`512²` joint)** EMA weights (swapping `t_emb` for the 32-d `z` projection + zero-init 2D spatial noise injection) to accelerate convergence.
