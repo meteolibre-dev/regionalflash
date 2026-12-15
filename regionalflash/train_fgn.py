@@ -23,7 +23,6 @@ from .dataset import (
     DEFAULT_NORM_VERSION,
     ObsNormProfile,
     RegionalFlashMultimodalDataset,
-    download_from_hf,
     get_norm_profile,
     load_cerra_delta_scale,
     seed_worker,
@@ -31,7 +30,7 @@ from .dataset import (
 from .fgn import fgn_trainer_step, sample_next_step_fgn
 from .model import RegionalFlashFGN3D
 from .solar import N_SOLAR_2D_CHANNELS
-from .train import _disable_thp_linux, build_cerra_channel_weights, update_ema
+from .train import _disable_thp_linux, build_cerra_channel_weights, download_from_hf, update_ema
 
 log = logging.getLogger("regionalflash.train_fgn")
 
