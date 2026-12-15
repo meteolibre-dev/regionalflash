@@ -454,12 +454,17 @@ def sample_tiled_europe_fgn(
     frame0_full = torch.cat([grid_prev, metar_prev, sat_mask_prev, radar_mask_prev, met_any_prev, static], dim=0)
     frame1_full = torch.cat([grid_ctx, metar_ctx, sat_mask_ctx, radar_mask_ctx, met_any_ctx, static], dim=0)
 
+    lat_np = lat.detach().cpu().numpy()
+    lon_np = lon.detach().cpu().numpy()
+    tf_cpu = time_feats.detach().cpu()
+
     c_solar_2d = int(getattr(model, "c_solar_2d", 0))
     if c_solar_2d > 0:
         cerra_unix_s = float(ctx_unix_s) - 2.0 * 3600.0
-        solar_2d_full = solar_step_insolation_2d_from_latlon(
-            cerra_unix_s, lat, lon, step_hours=float(config.STEP_HOURS)
+        sol_np = solar_step_insolation_2d_from_latlon(
+            cerra_unix_s, lat_np, lon_np, step_hours=float(config.STEP_HOURS)
         )
+        solar_2d_full: torch.Tensor | None = torch.from_numpy(sol_np).to(device=device, dtype=grid_ctx.dtype)
     else:
         solar_2d_full = None
 
@@ -472,10 +477,6 @@ def sample_tiled_europe_fgn(
         2.0 * math.pi * (torch.arange(tile_size, device=device, dtype=torch.float32) + 0.5) / tile_size
     )
     w2d = (w1d[:, None] * w1d[None, :]).clamp(min=1e-4)  # (T, T)
-
-    lat_np = lat.detach().cpu().numpy()
-    lon_np = lon.detach().cpu().numpy()
-    tf_cpu = time_feats.detach().cpu()
 
     g_conds = []
     for y0, x0 in coords:
