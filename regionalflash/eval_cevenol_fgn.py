@@ -22,7 +22,7 @@ import torch
 
 from . import config
 from .dataset import RegionalFlashMultimodalDataset, get_norm_profile, load_cerra_delta_scale
-from .eval_cevenol import _csi, _load_full_domain_frame, _plot_grid
+from .eval_cevenol import _csi, _plot_grid, _read_region_frame
 from .fgn import sample_tiled_europe_fgn
 from .flow import default_tile_stride, project_ar_feedback
 from .model import RegionalFlashFGN3D, infer_air_attn_heads, infer_metar_head_type, infer_solar_2d_channels
@@ -114,7 +114,7 @@ def main() -> None:
     # Load t0-1, t0, ..., t0+lead_steps (index 0 = t0-1, index 1 = t0, index 2 = +3h, ...)
     gt_grids, gt_metars, gt_s_masks, gt_r_masks, gt_m_masks = [], [], [], [], []
     for k in range(-1, args.lead_steps + 1):
-        g, m, sm, rm, mm = _load_full_domain_frame(ds, start_idx + k, y0, x0, H, W)
+        g, m, sm, rm, mm = _read_region_frame(ds, start_idx + k, y0, x0, H, W)
         gt_grids.append(g)
         gt_metars.append(m)
         gt_s_masks.append(sm)
@@ -155,13 +155,15 @@ def main() -> None:
 
         for step in range(args.lead_steps):
             t_cur = start_idx + step
+            sm_next = torch.from_numpy(gt_s_masks[step + 2]).to(device)
+            rm_next = torch.from_numpy(gt_r_masks[step + 2]).to(device)
             tf = torch.from_numpy(ds.time_feats[t_cur]).to(device)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
                 pred_g, pred_m = sample_tiled_europe_fgn(
                     model,
                     prev_g, cur_g, prev_m, cur_m,
-                    sm_prev, sm_cur, sm_fov_t,
-                    rm_prev, rm_cur, rm_cur,
+                    sm_prev, sm_cur, sm_next,
+                    rm_prev, rm_cur, rm_next,
                     mm_prev, mm_cur,
                     static_t, lat_t, lon_t, tf,
                     ctx_unix_s=float(ds.ctx_unix_s[t_cur]),
@@ -180,7 +182,7 @@ def main() -> None:
                     metar_delta_scale=metar_delta_scale,
                 )
             pred_g, pred_m = project_ar_feedback(
-                pred_g, pred_m, sm_fov_t, rm_cur, mm_cur, norm_profile=norm_profile
+                pred_g, pred_m, sm_next, rm_next, mm_cur, norm_profile=norm_profile
             )
             all_pred_grids[m_idx, step] = pred_g.float().cpu().numpy()
             all_pred_metars[m_idx, step] = pred_m.float().cpu().numpy()
@@ -188,8 +190,8 @@ def main() -> None:
             # Shift 2-frame history window: (t-3h, t) <- (t, t+3h)
             prev_g, cur_g = cur_g, pred_g
             prev_m, cur_m = cur_m, pred_m
-            sm_prev, sm_cur = sm_cur, sm_fov_t
-            rm_prev = rm_cur
+            sm_prev, sm_cur = sm_cur, sm_next
+            rm_prev, rm_cur = rm_cur, rm_next
             mm_prev = mm_cur
 
         log.info("  member %d/%d (%dh) done (%.1fs elapsed)", m_idx + 1, n_members, 3 * args.lead_steps, time.time() - t0_wall)
@@ -211,9 +213,13 @@ def main() -> None:
     ir11_std = float(norm_profile.sat_std[8])
     met_t2m_std = float(norm_profile.metar_std[0])
 
-    # Cévennes zoom box (identical to eval_cevenol.py)
-    cy_lo, cy_hi = max(0, 290 - y0), min(H, 600 - y0)
-    cx_lo, cx_hi = max(0, 355 - x0), min(W, 665 - x0)
+    # Cévennes mask & zoom box (identical to eval_cevenol.py)
+    lat_np = ds.lat[y0 : y0 + H, x0 : x0 + W]
+    lon_np = ds.lon[y0 : y0 + H, x0 : x0 + W]
+    cev_mask = (lat_np >= 43.2) & (lat_np <= 45.0) & (lon_np >= 2.8) & (lon_np <= 5.0)
+    cy, cx = 418, 474
+    zy0, zy1 = max(0, (cy - y0) - 128), min(H, (cy - y0) + 128)
+    zx0, zx1 = max(0, (cx - x0) - 128), min(W, (cx - x0) + 128)
 
     pred_m1 = all_pred_grids[0]
     pred_em = all_pred_grids.mean(axis=0)
@@ -233,7 +239,7 @@ def main() -> None:
         gt_rm = gt_r_masks[step + 2][0] > 0.5
         gt_mm0 = gt_m_masks[step + 2][0] > 0.5
 
-        # Member 1 metrics (apples-to-apples vs v5.1 single-member Heun-11)
+        # Member 1 metrics (apples-to-apples vs v5.1 single-member Heun-11) & Ensemble Mean
         c57_m1 = float(np.sqrt(np.mean((pred_m1[step, :57] - gt_g[:57]) ** 2)))
         c57_em = float(np.sqrt(np.mean((pred_em[step, :57] - gt_g[:57]) ** 2)))
         ssr = float("nan")
@@ -243,30 +249,34 @@ def main() -> None:
 
         t2m_m1 = float(np.mean(np.abs(pred_m1[step, t2m_i] - gt_g[t2m_i])) * t2m_std)
         t2m_em = float(np.mean(np.abs(pred_em[step, t2m_i] - gt_g[t2m_i])) * t2m_std)
-        z500_m1 = float(np.mean(np.abs(pred_m1[step, z500_i] - gt_g[z500_i])) * z500_std / 98.0665)
-        z500_em = float(np.mean(np.abs(pred_em[step, z500_i] - gt_g[z500_i])) * z500_std / 98.0665)
+        z500_m1 = float(np.mean(np.abs(pred_m1[step, z500_i] - gt_g[z500_i])) * z500_std)
+        z500_em = float(np.mean(np.abs(pred_em[step, z500_i] - gt_g[z500_i])) * z500_std)
         msl_m1 = float(np.mean(np.abs(pred_m1[step, msl_i] - gt_g[msl_i])) * msl_std)
         msl_em = float(np.mean(np.abs(pred_em[step, msl_i] - gt_g[msl_i])) * msl_std)
 
-        gt_w10 = np.hypot(gt_g[u10_i] * u10_std + u10_mean, gt_g[v10_i] * v10_std + v10_mean)
-        pr_w10_m1 = np.hypot(pred_m1[step, u10_i] * u10_std + u10_mean, pred_m1[step, v10_i] * v10_std + v10_mean)
-        pr_w10_em = np.hypot(pred_em[step, u10_i] * u10_std + u10_mean, pred_em[step, v10_i] * v10_std + v10_mean)
-        w10_m1 = float(np.mean(np.abs(pr_w10_m1 - gt_w10)))
-        w10_em = float(np.mean(np.abs(pr_w10_em - gt_w10)))
+        gt_u10 = gt_g[u10_i] * u10_std + u10_mean
+        gt_v10 = gt_g[v10_i] * v10_std + v10_mean
+        pr_u10_m1 = pred_m1[step, u10_i] * u10_std + u10_mean
+        pr_v10_m1 = pred_m1[step, v10_i] * v10_std + v10_mean
+        pr_u10_em = pred_em[step, u10_i] * u10_std + u10_mean
+        pr_v10_em = pred_em[step, v10_i] * v10_std + v10_mean
+        w10_m1 = float(np.sqrt((pr_u10_m1 - gt_u10) ** 2 + (pr_v10_m1 - gt_v10) ** 2).mean())
+        w10_em = float(np.sqrt((pr_u10_em - gt_u10) ** 2 + (pr_v10_em - gt_v10) ** 2).mean())
 
-        ir11_m1 = float(np.mean(np.abs(pred_m1[step, ir11_i][gt_sm] - gt_g[ir11_i][gt_sm])) * ir11_std) if gt_sm.any() else float("nan")
-        ir11_em = float(np.mean(np.abs(pred_em[step, ir11_i][gt_sm] - gt_g[ir11_i][gt_sm])) * ir11_std) if gt_sm.any() else float("nan")
+        gt_ir = norm_profile.denormalize_sat(gt_g[ir11_i], band_idx=8)
+        pr_ir_m1 = norm_profile.denormalize_sat(pred_m1[step, ir11_i], band_idx=8)
+        pr_ir_em = norm_profile.denormalize_sat(pred_em[step, ir11_i], band_idx=8)
+        ir11_m1 = float(np.abs(pr_ir_m1[gt_sm] - gt_ir[gt_sm]).mean()) if gt_sm.any() else float("nan")
+        ir11_em = float(np.abs(pr_ir_em[gt_sm] - gt_ir[gt_sm]).mean()) if gt_sm.any() else float("nan")
         met_mae_m1 = float(np.mean(np.abs(met_m1[step, 0][gt_mm0] - gt_m[0][gt_mm0])) * met_t2m_std) if gt_mm0.any() else float("nan")
         met_mae_em = float(np.mean(np.abs(met_em[step, 0][gt_mm0] - gt_m[0][gt_mm0])) * met_t2m_std) if gt_mm0.any() else float("nan")
 
         gt_dbz = norm_profile.denormalize_radar(gt_g[rad_i])
         pr_dbz = norm_profile.denormalize_radar(pred_m1[step, rad_i])
         eu_csi20 = _csi(pr_dbz[gt_rm], gt_dbz[gt_rm], 20.0) if gt_rm.any() else float("nan")
-        cev_rm = gt_rm[cy_lo:cy_hi, cx_lo:cx_hi]
-        cev_gt = gt_dbz[cy_lo:cy_hi, cx_lo:cx_hi]
-        cev_pr = pr_dbz[cy_lo:cy_hi, cx_lo:cx_hi]
-        cev_csi20 = _csi(cev_pr[cev_rm], cev_gt[cev_rm], 20.0) if cev_rm.any() else float("nan")
-        cev_csi35 = _csi(cev_pr[cev_rm], cev_gt[cev_rm], 35.0) if cev_rm.any() else float("nan")
+        cev_valid = cev_mask & gt_rm
+        cev_csi20 = _csi(pr_dbz[cev_valid], gt_dbz[cev_valid], 20.0) if cev_valid.any() else float("nan")
+        cev_csi35 = _csi(pr_dbz[cev_valid], gt_dbz[cev_valid], 35.0) if cev_valid.any() else float("nan")
 
         t_str = str(ts_df.loc[start_idx + step + 1, "timestamp_utc"])[:16]
         log.info(
@@ -274,8 +284,8 @@ def main() -> None:
             "IR11=%.2f/%.2f°C MET=%.2f/%.2f°C | EU20=%.2f Cév: max(gt=%.1f,pr=%.1f) CSI20=%.2f CSI35=%.2f",
             lead_h, t_str, c57_m1, c57_em, ssr, t2m_m1, t2m_em, z500_m1, z500_em, msl_m1, msl_em, w10_m1, w10_em,
             ir11_m1, ir11_em, met_mae_m1, met_mae_em, eu_csi20,
-            float(cev_gt[cev_rm].max()) if cev_rm.any() else 0.0,
-            float(cev_pr[cev_rm].max()) if cev_rm.any() else 0.0,
+            float(gt_dbz[cev_valid].max()) if cev_valid.any() else 0.0,
+            float(pr_dbz[cev_valid].max()) if cev_valid.any() else 0.0,
             cev_csi20, cev_csi35,
         )
         records.append({
@@ -317,8 +327,8 @@ def main() -> None:
 
     # Plot Member 1 full-Europe & Cévennes Zoom (shift gt_grids[1:] so index 0 == t0 matching _plot_grid)
     show_steps = [s for s in [0, 1, 3, 5, 7] if s < args.lead_steps]
-    lsm = ds.static[0, y0 : y0 + H, x0 : x0 + W]
-    orog = ds.static[1, y0 : y0 + H, x0 : x0 + W]
+    lsm = ds.static[1, y0 : y0 + H, x0 : x0 + W]
+    orog = ds.static[0, y0 : y0 + H, x0 : x0 + W]
     full_png = args.out_dir / f"cevenol_full_{H}_t{start_idx}_{args.tag}.png"
     zoom_png = args.out_dir / f"cevenol_full_{H}_zoom_t{start_idx}_{args.tag}.png"
     _plot_grid(
@@ -331,7 +341,7 @@ def main() -> None:
         zoom_png,
         f"RegionalFlash v6 FGN (1-step, member 1/{n_members}) — Cévennes Zoom (init {str(ts_utc.iloc[start_idx])[:16]} UTC)",
         gt_grids[1:], pred_m1, gt_s_masks[1:], lsm, orog, ts_df, start_idx, show_steps,
-        slice(cy_lo, cy_hi), slice(cx_lo, cx_hi), rad_i, ir11_i, norm_profile,
+        slice(zy0, zy1), slice(zx0, zx1), rad_i, ir11_i, norm_profile,
     )
     log.info("Saved figures -> %s, %s", full_png, zoom_png)
 
