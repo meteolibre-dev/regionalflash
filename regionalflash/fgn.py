@@ -468,8 +468,8 @@ def sample_tiled_europe_fgn(
     else:
         solar_2d_full = None
 
-    ys = _axis_tile_starts(H, tile_size, stride)
-    xs = _axis_tile_starts(W, tile_size, stride)
+    ys = _axis_tile_starts(H, 0, H, tile_size, stride, 0)
+    xs = _axis_tile_starts(W, 0, W, tile_size, stride, 0)
     coords = [(y0, x0) for y0 in ys for x0 in xs]
 
     # Smooth 2D raised-cosine window (exact same blending as sample_tiled_europe)
