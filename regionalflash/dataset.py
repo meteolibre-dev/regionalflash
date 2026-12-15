@@ -257,11 +257,15 @@ class RegionalFlashMultimodalDataset:
         seed: int = 42,
         shard_reuse: int = 1,
         norm_version: str = DEFAULT_NORM_VERSION,
+        history_frames: int = 1,
     ) -> None:
         root = Path(data_dir)
         self.norm_profile = get_norm_profile(norm_version)
         self.norm_version = self.norm_profile.version
         self.patch_size = patch_size
+        self.history_frames = int(history_frames)
+        if self.history_frames not in (1, 2):
+            raise ValueError(f"Unsupported history_frames={self.history_frames}. Expected 1 or 2.")
         self.random_crop = (split == "train") if random_crop is None else random_crop
         self.samples_per_epoch = samples_per_epoch
         self.seed = int(seed)
@@ -359,10 +363,16 @@ class RegionalFlashMultimodalDataset:
         )
         avail_mask = ts_df["period"].isin(self.cerra_arrays.keys()).to_numpy()
         valid = split_mask & avail_mask
-        self.anchors = np.asarray(
-            [t0 for t0 in range(self.n_times - 1) if valid[t0] and valid[t0 + 1]],
-            dtype=np.int64,
-        )
+        if self.history_frames == 2:
+            self.anchors = np.asarray(
+                [t0 for t0 in range(1, self.n_times - 1) if valid[t0 - 1] and valid[t0] and valid[t0 + 1]],
+                dtype=np.int64,
+            )
+        else:
+            self.anchors = np.asarray(
+                [t0 for t0 in range(self.n_times - 1) if valid[t0] and valid[t0 + 1]],
+                dtype=np.int64,
+            )
 
         # Deterministic tile coordinates for validation
         ys = list(range(0, self.ny - patch_size + 1, tile_stride))
@@ -398,6 +408,39 @@ class RegionalFlashMultimodalDataset:
         mask = (raw[..., 11:12] > 0.5).transpose(2, 0, 1).astype(np.float32)
         norm = self.norm_profile.normalize_sat(vals, mask)
         return norm, mask
+
+    def _read_cerra_triplet(self, t0: int, y0: int, x0: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Read 3 consecutive CERRA frames `(t0-1, t0, t0+1)` in one contiguous slice when possible."""
+        y1, x1 = y0 + self.patch_size, x0 + self.patch_size
+        pm, p0, p1 = str(self.periods_by_t[t0 - 1]), str(self.periods_by_t[t0]), str(self.periods_by_t[t0 + 1])
+        lm, l0, l1 = int(self.local_idx_by_t[t0 - 1]), int(self.local_idx_by_t[t0]), int(self.local_idx_by_t[t0 + 1])
+        if pm == p0 == p1:
+            seq = np.asarray(self.cerra_arrays[p0][lm : lm + 3, y0:y1, x0:x1, :], dtype=np.float32)
+            cm, c0, c1 = seq[0], seq[1], seq[2]
+        else:
+            cm = np.asarray(self.cerra_arrays[pm][lm, y0:y1, x0:x1, :], dtype=np.float32)
+            c0 = np.asarray(self.cerra_arrays[p0][l0, y0:y1, x0:x1, :], dtype=np.float32)
+            c1 = np.asarray(self.cerra_arrays[p1][l1, y0:y1, x0:x1, :], dtype=np.float32)
+        cm = np.clip((np.transpose(cm, (2, 0, 1)) - self.cerra_mean) / self.cerra_std, -8.0, 8.0)
+        c0 = np.clip((np.transpose(c0, (2, 0, 1)) - self.cerra_mean) / self.cerra_std, -8.0, 8.0)
+        c1 = np.clip((np.transpose(c1, (2, 0, 1)) - self.cerra_mean) / self.cerra_std, -8.0, 8.0)
+        return cm, c0, c1
+
+    def _read_radar_triplet(
+        self, t0: int, y0: int, x0: int
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        P = self.patch_size
+        if self.radar_arr is None:
+            z = np.zeros((1, P, P), dtype=np.float32)
+            return z, z, z, z, z, z
+        seq = np.asarray(self.radar_arr[t0 - 1 : t0 + 2, y0 : y0 + P, x0 : x0 + P, :], dtype=np.float32)
+        mm = (seq[0, ..., 1:2] > 0.5).transpose(2, 0, 1).astype(np.float32)
+        m0 = (seq[1, ..., 1:2] > 0.5).transpose(2, 0, 1).astype(np.float32)
+        m1 = (seq[2, ..., 1:2] > 0.5).transpose(2, 0, 1).astype(np.float32)
+        rm = self.norm_profile.normalize_radar(seq[0, ..., 0:1].transpose(2, 0, 1), mm)
+        r0 = self.norm_profile.normalize_radar(seq[1, ..., 0:1].transpose(2, 0, 1), m0)
+        r1 = self.norm_profile.normalize_radar(seq[2, ..., 0:1].transpose(2, 0, 1), m1)
+        return rm, mm, r0, m0, r1, m1
 
     def _read_radar_pair(self, t0: int, y0: int, x0: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         P = self.patch_size
@@ -441,18 +484,33 @@ class RegionalFlashMultimodalDataset:
             t0 = int(self.anchors[idx // n_tiles])
             y0, x0 = self.tile_coords[idx % n_tiles]
 
-        c0, c1 = self._read_cerra_pair(t0, y0, x0)
-        s0, sm0 = self._read_sat_frame(t0, y0, x0)
-        s1, sm1 = self._read_sat_frame(t0 + 1, y0, x0)
-        r0, rm0, r1, rm1 = self._read_radar_pair(t0, y0, x0)
-
-        if self.metar_idx is not None:
-            m0, mm0 = self.metar_idx.rasterize_patch(t0, y0, x0, P)
-            m1, mm1 = self.metar_idx.rasterize_patch(t0 + 1, y0, x0, P)
+        if self.history_frames == 2:
+            cm, c0, c1 = self._read_cerra_triplet(t0, y0, x0)
+            sm_val, smm = self._read_sat_frame(t0 - 1, y0, x0)
+            s0, sm0 = self._read_sat_frame(t0, y0, x0)
+            s1, sm1 = self._read_sat_frame(t0 + 1, y0, x0)
+            rm_val, rmm, r0, rm0, r1, rm1 = self._read_radar_triplet(t0, y0, x0)
+            if self.metar_idx is not None:
+                m_prev, mm_prev = self.metar_idx.rasterize_patch(t0 - 1, y0, x0, P)
+                m0, mm0 = self.metar_idx.rasterize_patch(t0, y0, x0, P)
+                m1, mm1 = self.metar_idx.rasterize_patch(t0 + 1, y0, x0, P)
+            else:
+                m_prev = np.zeros((6, P, P), dtype=np.float32)
+                mm_prev = np.zeros((6, P, P), dtype=bool)
+                m0, mm0, m1, mm1 = m_prev, mm_prev, m_prev, mm_prev
+            grid_prev = np.concatenate([cm, sm_val, rm_val], axis=0)  # (69, P, P)
         else:
-            m0 = np.zeros((6, P, P), dtype=np.float32)
-            mm0 = np.zeros((6, P, P), dtype=bool)
-            m1, mm1 = m0, mm0
+            c0, c1 = self._read_cerra_pair(t0, y0, x0)
+            s0, sm0 = self._read_sat_frame(t0, y0, x0)
+            s1, sm1 = self._read_sat_frame(t0 + 1, y0, x0)
+            r0, rm0, r1, rm1 = self._read_radar_pair(t0, y0, x0)
+            if self.metar_idx is not None:
+                m0, mm0 = self.metar_idx.rasterize_patch(t0, y0, x0, P)
+                m1, mm1 = self.metar_idx.rasterize_patch(t0 + 1, y0, x0, P)
+            else:
+                m0 = np.zeros((6, P, P), dtype=np.float32)
+                mm0 = np.zeros((6, P, P), dtype=bool)
+                m1, mm1 = m0, mm0
 
         grid_ctx = np.concatenate([c0, s0, r0], axis=0)  # (69, P, P)
         grid_tgt = np.concatenate([c1, s1, r1], axis=0)  # (69, P, P)
@@ -500,6 +558,12 @@ class RegionalFlashMultimodalDataset:
             "time_idx": np.int64(t0),
             "yx": np.asarray([y0, x0], dtype=np.int64),
         }
+        if self.history_frames == 2:
+            sample["grid_prev"] = grid_prev
+            sample["metar_prev"] = m_prev
+            sample["sat_mask_prev"] = smm
+            sample["radar_mask_prev"] = rmm
+            sample["metar_mask_prev"] = mm_prev
         if self.landcover is not None:
             sample["landcover"] = self.landcover[:, y0 : y0 + P, x0 : x0 + P]
         return sample
@@ -684,6 +748,12 @@ class RegionalFlashSequenceDataset(RegionalFlashMultimodalDataset):
             "time_idx": np.int64(t0),
             "yx": np.asarray([y0, x0], dtype=np.int64),
         }
+        if self.history_frames == 2:
+            sample["grid_prev"] = grid_prev
+            sample["metar_prev"] = m_prev
+            sample["sat_mask_prev"] = smm
+            sample["radar_mask_prev"] = rmm
+            sample["metar_mask_prev"] = mm_prev
         if self.landcover is not None:
             sample["landcover"] = self.landcover[:, y0 : y0 + P, x0 : x0 + P]
         return sample

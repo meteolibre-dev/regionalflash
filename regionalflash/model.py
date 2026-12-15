@@ -1048,3 +1048,295 @@ class RegionalFlashJiT3D(nn.Module):
                 metar_tokens = s * target_tokens + (1.0 - s) * target_tokens.detach()
             pred_metar = self.head_metar(metar_tokens, ctx_metar, noisy_metar, ctx_metar_mask, static, land_feat=aux_pix)
         return pred_grid, pred_metar
+
+
+# ==============================================================================
+# 5. RegionalFlash v6 — 1-Step Functional Generative Network (FGN, T = 2 History)
+# ==============================================================================
+
+class SpatialNoiseEmbed(nn.Module):
+    """Low-resolution tile-consistent 2D spatial noise encoder for RegionalFlash v6 FGN.
+
+    Accepts a smooth Gaussian random field `(B, c_noise, H, W)` (bilinearly upsampled from a
+    coarse 1/8 grid on the full European canvas so overlapping tiles share identical noise at
+    arbitrary strides) and projects it to:
+      1. Patch tokens `(B, Hp * Wp, embed_dim)` added to frame 1 (`t`) tokens.
+      2. Pixel features `(B, metar_head_dim, H, W)` added to the ConvGRU METAR head aux stream.
+    """
+
+    def __init__(
+        self,
+        c_noise: int,
+        patch_size: tuple[int, int, int],
+        embed_dim: int,
+        metar_head_dim: int = 64,
+    ):
+        super().__init__()
+        self.c_noise = int(c_noise)
+        _, ph, pw = patch_size
+        self.to_tokens = nn.Sequential(
+            nn.Conv2d(self.c_noise, embed_dim, kernel_size=(ph, pw), stride=(ph, pw)),
+            nn.SiLU(),
+            nn.Conv2d(embed_dim, embed_dim, kernel_size=1),
+        )
+        self.to_metar = nn.Sequential(
+            nn.Conv2d(self.c_noise, metar_head_dim, kernel_size=1),
+            nn.SiLU(),
+            nn.Conv2d(metar_head_dim, metar_head_dim, kernel_size=1),
+        )
+
+    def forward(self, z_spatial: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        tok = self.to_tokens(z_spatial).flatten(2).transpose(1, 2)  # (B, Hp * Wp, D)
+        pix = self.to_metar(z_spatial)                              # (B, metar_head_dim, H, W)
+        return tok, pix
+
+
+class RegionalFlashFGN3D(nn.Module):
+    """1-step 2-frame-history Functional Generative Network (WeatherNext 2-style FGN).
+
+    Input tensor shape: `(B, C_in, 2, H, W)` where:
+      - `t = 0`: clean past state at `t - 3h` `[CERRA(t-3h), Sat(t-1h), Radar(t-1h), METAR(t-1h), masks, static]`
+      - `t = 1`: clean current state at `t`   `[CERRA(t),    Sat(t+2h), Radar(t+2h), METAR(t+2h), masks, static]`
+
+    Stochasticity (1-step generative ensemble, zero iterative ODE denoising):
+      - `z_global`:  `(B, global_noise_dim)` global N(0, 1) latent modulating every AdaLN block
+                     (shared across all tiles of an ensemble member -> seamless global coherence).
+      - `z_spatial`: optional `(B, spatial_noise_ch, H, W)` smooth 2D Gaussian random field
+                     cropped from one full-Europe canvas -> localized 5.5 km convective & cirrus spread.
+
+    Outputs (single forward pass predicting `t + 3h`):
+      - `pred_grid`:  `(B, 69, H, W)` -> tendency-scaled CERRA residual (57) + absolute Sat (11) + Radar (1)
+      - `pred_metar`: `(B, 6, H, W)`  -> tendency-scaled slow METAR residual + absolute fast METAR
+    """
+
+    def __init__(
+        self,
+        c_grid_out: int = 69,
+        c_metar_out: int = 6,
+        c_cond_extra: int = 9,
+        c_static: int = 6,
+        img_size: tuple[int, int] = (128, 128),
+        patch_size: tuple[int, int, int] = (1, 8, 8),
+        embed_dim: int = 1024,
+        depth: int = 12,
+        num_heads: int = 16,
+        global_cond_dim: int = 14,   # [time(4), lat/lon(2), solar_ctx+tgt+noon(8)] (no t_flow!)
+        global_noise_dim: int = 32,  # WeatherNext 2 32-d global functional noise vector
+        spatial_noise_ch: int = 4,   # Low-res tile-consistent 2D spatial noise channels
+        adaln_rank: int = 128,
+        metar_head_dim: int = 64,
+        metar_head_type: str = "convgru",
+        metar_head_layers: int = 2,
+        metar_head_kernel: int = 3,
+        metar_trunk_grad_scale: float = 0.0,
+        c_landcover: int = 7,
+        c_solar_2d: int = 3,
+        air_attn_heads: int = 8,
+    ):
+        super().__init__()
+        self.c_grid_out = c_grid_out
+        self.c_metar_out = c_metar_out
+        self.c_landcover = int(c_landcover)
+        self.c_solar_2d = int(c_solar_2d)
+        self.air_attn_heads = int(air_attn_heads)
+        self.global_cond_dim = int(global_cond_dim)
+        self.global_noise_dim = int(global_noise_dim)
+        self.spatial_noise_ch = int(spatial_noise_ch)
+        self.c_in = c_grid_out + c_metar_out + c_cond_extra
+        self.patch_size = patch_size
+        self.embed_dim = embed_dim
+        self.metar_trunk_grad_scale = max(0.0, float(metar_trunk_grad_scale))
+        self.metar_head_type = str(metar_head_type)
+
+        H, W = img_size
+        self.grid_t = 2
+        self.grid_h = H // patch_size[1]
+        self.grid_w = W // patch_size[2]
+        self.tokens_per_frame = self.grid_h * self.grid_w
+        seq_len = self.grid_t * self.tokens_per_frame
+
+        self.patch_embed = AtmosphericPatchEmbed(patch_size, embed_dim, air_attn_heads=self.air_attn_heads)
+        self.landcover_embed = (
+            LandCoverEmbed(c_landcover, patch_size, embed_dim, metar_head_dim)
+            if c_landcover > 0 else None
+        )
+        self.solar_embed = (
+            Solar2DEmbed(c_solar_2d, patch_size, embed_dim, metar_head_dim)
+            if c_solar_2d > 0 else None
+        )
+        self.spatial_noise_embed = (
+            SpatialNoiseEmbed(spatial_noise_ch, patch_size, embed_dim, metar_head_dim)
+            if spatial_noise_ch > 0 else None
+        )
+        self.rope = RoPE3D(embed_dim // num_heads, max_t=4, max_h=self.grid_h * 2, max_w=self.grid_w * 2)
+
+        # Global functional conditioning: [physical scalars (14), global noise z (32)]
+        self.context_mlp = nn.Sequential(
+            nn.Linear(self.global_cond_dim + self.global_noise_dim, embed_dim),
+            nn.SiLU(),
+            nn.Linear(embed_dim, embed_dim),
+        )
+
+        self.blocks = nn.ModuleList([
+            JiTBlock(
+                dim=embed_dim,
+                num_heads=num_heads,
+                n_ctx_tokens=self.tokens_per_frame,
+                seq_len=seq_len,
+                mlp_ratio=2.6,
+                prefix_attn=False,
+                kv_ctx_noise=0.0,
+                adaln_rank=adaln_rank,
+                adaln_gate_init=0.0,
+            )
+            for _ in range(depth)
+        ])
+
+        self.norm_final = RMSNorm(embed_dim)
+        self.adaLN_final = AdaLNModulation(embed_dim, n_params=2, rank=adaln_rank, gate_init=0.0)
+
+        self.head_grid = StructuredGridDecoder(
+            patch_size=patch_size,
+            embed_dim=embed_dim,
+            n_levels=len(config.PRESSURE_LEVELS_HPA),
+            n_air_vars=len(config.CERRA_PL_VARS),
+            n_2d_channels=c_grid_out - len(config.PRESSURE_LEVELS_HPA) * len(config.CERRA_PL_VARS),
+        )
+        if self.metar_head_type == "convgru":
+            self.head_metar = ConvGRUMetarHead(
+                patch_size=patch_size,
+                embed_dim=embed_dim,
+                metar_channels=c_metar_out,
+                static_channels=c_static,
+                hidden_dim=metar_head_dim,
+                scalar_dim=self.global_cond_dim + self.global_noise_dim,
+                kernel_size=metar_head_kernel,
+                num_layers=metar_head_layers,
+                num_frames=self.grid_t,
+            )
+        else:
+            self.head_metar = MetarRefinementHead(
+                patch_size=patch_size,
+                embed_dim=embed_dim,
+                metar_channels=c_metar_out,
+                static_channels=c_static,
+                hidden_dim=metar_head_dim,
+            )
+
+        self._init_weights()
+
+    def _init_weights(self) -> None:
+        for m in self.modules():
+            if isinstance(m, (nn.Linear, nn.Conv3d, nn.Conv2d, nn.Conv1d)):
+                nn.init.trunc_normal_(m.weight, std=0.02)
+                if m.bias is not None:
+                    nn.init.zeros_(m.bias)
+            elif isinstance(m, nn.Embedding):
+                nn.init.trunc_normal_(m.weight, std=0.02)
+        if self.metar_head_type == "convgru":
+            for m in self.head_metar.modules():
+                if isinstance(m, (nn.Conv2d, nn.Linear)):
+                    nn.init.kaiming_normal_(m.weight, mode="fan_in", nonlinearity="relu")
+                    if m.bias is not None:
+                        nn.init.zeros_(m.bias)
+            if self.head_metar.frame_emb is not None:
+                nn.init.trunc_normal_(self.head_metar.frame_emb.weight, std=0.02)
+        # Small non-zero AdaLN & head init (NOT exact zero!) so two FGN noise draws (X1, X2)
+        # differ immediately on step 1 and Fair CRPS's repulsive spread term -0.5*|X1 - X2|
+        # has clean non-zero symmetry-breaking gradients from iteration 1.
+        for blk in self.blocks:
+            nn.init.trunc_normal_(blk.adaln.up.weight, std=0.005)
+            nn.init.zeros_(blk.adaln.up.bias)
+        nn.init.trunc_normal_(self.adaLN_final.up.weight, std=0.005)
+        nn.init.zeros_(self.adaLN_final.up.bias)
+        nn.init.trunc_normal_(self.head_grid.air_out.weight, std=0.01)
+        nn.init.zeros_(self.head_grid.air_out.bias)
+        nn.init.trunc_normal_(self.head_grid.head_2d.linear.weight, std=0.01)
+        nn.init.zeros_(self.head_grid.head_2d.linear.bias)
+        if self.landcover_embed is not None:
+            nn.init.zeros_(self.landcover_embed.to_tokens.weight)
+            nn.init.zeros_(self.landcover_embed.to_tokens.bias)
+            nn.init.zeros_(self.landcover_embed.to_metar.weight)
+            nn.init.zeros_(self.landcover_embed.to_metar.bias)
+        if self.solar_embed is not None:
+            nn.init.zeros_(self.solar_embed.to_tokens_f0.weight)
+            nn.init.zeros_(self.solar_embed.to_tokens_f0.bias)
+            nn.init.zeros_(self.solar_embed.to_tokens_f1.weight)
+            nn.init.zeros_(self.solar_embed.to_tokens_f1.bias)
+            nn.init.zeros_(self.solar_embed.to_metar.weight)
+            nn.init.zeros_(self.solar_embed.to_metar.bias)
+
+    def forward(
+        self,
+        x_in: torch.Tensor,
+        global_cond: torch.Tensor,
+        z_global: torch.Tensor,
+        z_spatial: torch.Tensor | None,
+        ctx_metar: torch.Tensor,
+        prev_metar: torch.Tensor,
+        ctx_metar_mask: torch.Tensor,
+        static: torch.Tensor,
+        landcover: torch.Tensor | None = None,
+        solar_2d: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        B, _, T, H, W = x_in.shape
+        assert T == 2, f"Expected T=2 (t-3h and t history frames), got T={T}"
+
+        gc_z = torch.cat([global_cond, z_global.to(global_cond.dtype)], dim=-1)
+        c = self.context_mlp(gc_z)
+
+        tokens = self.patch_embed(x_in)  # (B, 2 * Hp * Wp, D)
+        Hp, Wp = H // self.patch_size[1], W // self.patch_size[2]
+        n_tpf = Hp * Wp
+
+        aux_pix = None
+        if self.landcover_embed is not None and landcover is not None:
+            land_tok, land_pix = self.landcover_embed(landcover)
+            tokens = tokens + torch.cat([land_tok, land_tok], dim=1)
+            aux_pix = land_pix
+        if self.solar_embed is not None and solar_2d is not None:
+            sol_f0, sol_f1, sol_pix = self.solar_embed(solar_2d)
+            tokens = tokens + torch.cat([sol_f0, sol_f1], dim=1)
+            aux_pix = sol_pix if aux_pix is None else (aux_pix + sol_pix)
+        if self.spatial_noise_embed is not None and z_spatial is not None:
+            noise_tok, noise_pix = self.spatial_noise_embed(z_spatial.to(tokens.dtype))
+            # Inject local spatial noise into frame 1 (current-step forecast tokens) + METAR aux
+            zeros_f0 = torch.zeros_like(noise_tok)
+            tokens = tokens + torch.cat([zeros_f0, noise_tok], dim=1)
+            aux_pix = noise_pix if aux_pix is None else (aux_pix + noise_pix)
+
+        for blk in self.blocks:
+            tokens = blk(tokens, self.rope, T, Hp, Wp, c, None)
+
+        shift_f, scale_f = self.adaLN_final(c).unsqueeze(1).unbind(dim=2)
+        tokens = self.norm_final(tokens) * (1.0 + scale_f) + shift_f
+
+        target_tokens = tokens[:, n_tpf:, :]
+        pred_grid = self.head_grid(target_tokens, H=H, W=W)
+
+        s = self.metar_trunk_grad_scale
+        if self.metar_head_type == "convgru":
+            if s <= 0.0:
+                metar_tokens = tokens.detach()
+            elif s == 1.0:
+                metar_tokens = tokens
+            else:
+                metar_tokens = s * tokens + (1.0 - s) * tokens.detach()
+            pred_metar = self.head_metar(
+                metar_tokens,
+                ctx_metar,
+                prev_metar,
+                ctx_metar_mask,
+                static,
+                global_cond=gc_z,
+                land_feat=aux_pix,
+            )
+        else:
+            if s <= 0.0:
+                metar_tokens = target_tokens.detach()
+            elif s == 1.0:
+                metar_tokens = target_tokens
+            else:
+                metar_tokens = s * target_tokens + (1.0 - s) * target_tokens.detach()
+            pred_metar = self.head_metar(metar_tokens, ctx_metar, prev_metar, ctx_metar_mask, static, land_feat=aux_pix)
+        return pred_grid, pred_metar
