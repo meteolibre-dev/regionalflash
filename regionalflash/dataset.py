@@ -11,6 +11,7 @@ For each anchor `t0` and `128x128` crop `(y0, x0)` on the `1069x1069` (5.5 km) C
 Missing/outside-FOV/non-station pixels are strictly set to neutral `0.0` AFTER normalization,
 paired with explicit binary validity masks (`sat_mask`, `radar_mask`, `metar_mask`).
 """
+from dataclasses import dataclass
 import json
 from pathlib import Path
 
@@ -19,24 +20,178 @@ import pandas as pd
 import zarr
 
 from . import config
-from .solar import solar_step_features
+from .solar import solar_step_features, solar_step_insolation_2d
 
 METAR_COLS = ["tmpc", "dwpc", "mslp_anom_hpa", "u10", "v10", "p01m"]
-# Simple physical normalization constants for METAR (tmpc, dwpc, mslp_anom, u10, v10, log1p(p01m))
-METAR_MEAN = np.array([10.0, 5.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
-METAR_STD = np.array([10.0, 10.0, 12.0, 6.0, 6.0, 1.0], dtype=np.float32)
 
-# SatWeave normalization: 3 reflectance bands (%) + 8 IR brightness temp bands (degC)
-SAT_MEAN = np.array([20.0] * 3 + [-20.0] * 8, dtype=np.float32)
-SAT_STD = np.array([25.0] * 3 + [25.0] * 8, dtype=np.float32)
 
-RADAR_SCALE = 20.0  # dBZ / 20.0 -> [0, 3.75]
+@dataclass(frozen=True)
+class ObsNormProfile:
+    """Versioned observation normalization & tendency-scaling profile (`v3` legacy vs `v4` empirical)."""
+
+    version: str
+    sat_mean: np.ndarray            # (11,)
+    sat_std: np.ndarray             # (11,)
+    sat_clip: tuple[float, float]
+    radar_mean: float               # dBZ
+    radar_std: float                # dBZ
+    radar_clip: tuple[float, float]
+    metar_mean: np.ndarray          # (6,)
+    metar_std: np.ndarray           # (6,)
+    metar_delta_std_3h: np.ndarray  # (6,) physical 3h tendency std for residual ch [0,1,2]; equals metar_std for [3,4,5]
+    metar_clip: tuple[float, float]
+    tendency_norm: bool
+
+    @property
+    def metar_residual_scale(self) -> np.ndarray:
+        """Dimensionless multiplier converting unit-variance x0_metar <-> state-normalized residual."""
+        if not self.tendency_norm:
+            return np.ones(6, dtype=np.float32)
+        return (self.metar_delta_std_3h / np.maximum(self.metar_std, 1e-6)).astype(np.float32)
+
+    def normalize_sat(self, phys: np.ndarray, mask: np.ndarray) -> np.ndarray:
+        """Normalize SatWeave `(..., 11, H, W)` physical values -> masked normalized float32."""
+        shape = (1,) * (phys.ndim - 3) + (11, 1, 1)
+        m = self.sat_mean.reshape(shape)
+        s = self.sat_std.reshape(shape)
+        lo, hi = self.sat_clip
+        norm = (phys - m) / s
+        return np.where(mask > 0.5, np.clip(norm, lo, hi), 0.0).astype(np.float32)
+
+    def denormalize_sat(self, norm: np.ndarray, band_idx: int | None = None) -> np.ndarray:
+        if band_idx is not None:
+            return norm * float(self.sat_std[band_idx]) + float(self.sat_mean[band_idx])
+        shape = (1,) * (norm.ndim - 3) + (11, 1, 1)
+        return norm * self.sat_std.reshape(shape) + self.sat_mean.reshape(shape)
+
+    def normalize_radar(self, dbz: np.ndarray, mask: np.ndarray) -> np.ndarray:
+        """Normalize OPERA radar dBZ `(..., 1, H, W)` -> masked zero-mean unit-variance float32."""
+        lo, hi = self.radar_clip
+        norm = (np.clip(dbz, 0.0, 75.0) - self.radar_mean) / self.radar_std
+        return np.where(mask > 0.5, np.clip(norm, lo, hi), 0.0).astype(np.float32)
+
+    def denormalize_radar(self, norm: np.ndarray) -> np.ndarray:
+        return np.clip(norm * self.radar_std + self.radar_mean, 0.0, 75.0)
+
+    def normalize_metar(self, phys_last6: np.ndarray) -> np.ndarray:
+        """Normalize METAR `(..., 6)` physical values (with `p01m` already `log1p`-transformed)."""
+        lo, hi = self.metar_clip
+        fin = np.isfinite(phys_last6)
+        return np.where(fin, np.clip((phys_last6 - self.metar_mean) / self.metar_std, lo, hi), 0.0).astype(np.float32)
+
+    def denormalize_metar(self, norm: np.ndarray, ch_idx: int) -> np.ndarray:
+        return norm * float(self.metar_std[ch_idx]) + float(self.metar_mean[ch_idx])
+
+
+# Legacy v1/v2/v3 profile (preserved for backwards-compatible evaluation/inference of older checkpoints)
+NORM_PROFILE_V3 = ObsNormProfile(
+    version="v3",
+    sat_mean=np.array([20.0] * 3 + [-20.0] * 8, dtype=np.float32),
+    sat_std=np.array([25.0] * 3 + [25.0] * 8, dtype=np.float32),
+    sat_clip=(-5.0, 5.0),
+    radar_mean=0.0,
+    radar_std=20.0,
+    radar_clip=(0.0, 4.0),
+    metar_mean=np.array([10.0, 5.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32),
+    metar_std=np.array([10.0, 10.0, 12.0, 6.0, 6.0, 1.0], dtype=np.float32),
+    metar_delta_std_3h=np.array([10.0, 10.0, 12.0, 6.0, 6.0, 1.0], dtype=np.float32),
+    metar_clip=(-6.0, 10.0),
+    tendency_norm=False,
+)
+
+# v4 empirical profile:
+#   - SatWeave: empirical 4-season per-band mean/std over 1.57M European pixels
+#   - OPERA Radar: empirical affine dBZ standardization over 33M valid train pixels (mean=0, std=1)
+#   - METAR: empirical train-split mean/std + 99.9%-trimmed 3h tendency std over 20.6M station obs
+#   - CERRA & slow METAR residuals scaled by 3h tendency std -> exact unit-variance x0 (SNR=1 @ t=0.5)
+NORM_PROFILE_V4 = ObsNormProfile(
+    version="v4",
+    sat_mean=np.array([7.26, 8.77, 8.32, 1.68, -39.19, -23.43, -3.35, -25.28, -0.59, -1.50, -20.11], dtype=np.float32),
+    sat_std=np.array([10.51, 12.33, 12.95, 20.14, 8.38, 12.12, 19.62, 16.37, 20.84, 20.91, 14.09], dtype=np.float32),
+    sat_clip=(-6.0, 10.0),
+    radar_mean=2.16,
+    radar_std=6.35,
+    radar_clip=(-0.5, 12.0),
+    metar_mean=np.array([12.52, 6.90, 3.41, 0.59, 0.11, 0.00], dtype=np.float32),
+    metar_std=np.array([9.37, 7.51, 9.94, 3.52, 3.51, 0.50], dtype=np.float32),
+    metar_delta_std_3h=np.array([2.76, 1.69, 1.35, 3.52, 3.51, 0.50], dtype=np.float32),
+    metar_clip=(-6.0, 10.0),
+    tendency_norm=True,
+)
+
+DEFAULT_NORM_VERSION = "v4"
+_NORM_PROFILES: dict[str, ObsNormProfile] = {
+    "v3": NORM_PROFILE_V3,
+    "v4": NORM_PROFILE_V4,
+}
+
+
+def get_norm_profile(version: str = DEFAULT_NORM_VERSION) -> ObsNormProfile:
+    v = str(version).lower()
+    if v not in _NORM_PROFILES:
+        raise ValueError(f"Unknown norm_version '{version}'. Expected one of {sorted(_NORM_PROFILES)}.")
+    return _NORM_PROFILES[v]
+
+
+def load_cerra_delta_scale(data_dir: str | Path) -> np.ndarray:
+    """Return dimensionless `(57,)` `delta_std_3h / std` ratio from `norm_stats.json`."""
+    stats = json.loads((Path(data_dir) / "norm_stats.json").read_text())
+    std = np.asarray(stats["std"], dtype=np.float32)
+    dstd = np.asarray(stats["delta_std_3h"], dtype=np.float32)
+    return np.maximum(dstd / np.maximum(std, 1e-6), 1e-3).astype(np.float32)
+
+
+def renormalize_obs_arrays(
+    sat_norm: np.ndarray,
+    sat_mask: np.ndarray,
+    radar_norm: np.ndarray,
+    radar_mask: np.ndarray,
+    metar_norm: np.ndarray,
+    metar_mask: np.ndarray,
+    src_profile: ObsNormProfile,
+    dst_profile: ObsNormProfile,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Convert `(sat_norm, radar_norm, metar_norm)` between `src_profile` and `dst_profile`."""
+    if src_profile.version == dst_profile.version:
+        return sat_norm, radar_norm, metar_norm
+
+    sat_phys = src_profile.denormalize_sat(sat_norm)
+    sat_out = dst_profile.normalize_sat(sat_phys, sat_mask)
+
+    rad_phys = src_profile.denormalize_radar(radar_norm)
+    rad_out = dst_profile.normalize_radar(rad_phys, radar_mask)
+
+    # metar_norm: (6, H, W), metar_mask: (6, H, W)
+    m_src = src_profile.metar_mean[:, None, None]
+    s_src = src_profile.metar_std[:, None, None]
+    m_dst = dst_profile.metar_mean[:, None, None]
+    s_dst = dst_profile.metar_std[:, None, None]
+    met_lo, met_hi = dst_profile.metar_clip
+    met_phys = metar_norm * s_src + m_src
+    met_out = np.where(
+        metar_mask > 0.5,
+        np.clip((met_phys - m_dst) / s_dst, met_lo, met_hi),
+        0.0,
+    ).astype(np.float32)
+    return sat_out, rad_out, met_out
+
+
+# Module-level defaults pointing to the active v4 profile
+METAR_MEAN = NORM_PROFILE_V4.metar_mean
+METAR_STD = NORM_PROFILE_V4.metar_std
+METAR_DELTA_STD_3H = NORM_PROFILE_V4.metar_delta_std_3h
+SAT_MEAN = NORM_PROFILE_V4.sat_mean
+SAT_STD = NORM_PROFILE_V4.sat_std
+RADAR_MEAN = NORM_PROFILE_V4.radar_mean
+RADAR_STD = NORM_PROFILE_V4.radar_std
+RADAR_SCALE = NORM_PROFILE_V4.radar_std  # alias kept for backwards-compatible imports
 
 
 class _MetarIndex:
     """Compact CSR-like in-memory index for O(1) sparse METAR lookup by `time_idx`."""
 
-    def __init__(self, obs_parquet: Path, n_times: int) -> None:
+    def __init__(self, obs_parquet: Path, n_times: int, norm_profile: ObsNormProfile | None = None) -> None:
+        self.norm_profile = norm_profile or get_norm_profile(DEFAULT_NORM_VERSION)
         df = pd.read_parquet(obs_parquet)
         t_idx = df["time_idx"].to_numpy(dtype=np.int32)
         order = np.argsort(t_idx, kind="mergesort")
@@ -78,7 +233,7 @@ class _MetarIndex:
         lx = xs[in_box] - x0
         v = self.vals[s:e][in_box]  # (K, 6)
         fin = np.isfinite(v)
-        v_norm = np.where(fin, np.clip((v - METAR_MEAN) / METAR_STD, -6.0, 10.0), 0.0)
+        v_norm = self.norm_profile.normalize_metar(v)
 
         for c in range(6):
             mc = fin[:, c]
@@ -101,8 +256,11 @@ class RegionalFlashMultimodalDataset:
         samples_per_epoch: int | None = None,
         seed: int = 42,
         shard_reuse: int = 1,
+        norm_version: str = DEFAULT_NORM_VERSION,
     ) -> None:
         root = Path(data_dir)
+        self.norm_profile = get_norm_profile(norm_version)
+        self.norm_version = self.norm_profile.version
         self.patch_size = patch_size
         self.random_crop = (split == "train") if random_crop is None else random_crop
         self.samples_per_epoch = samples_per_epoch
@@ -139,6 +297,12 @@ class RegionalFlashMultimodalDataset:
         static_raw = np.asarray(s_root["static"], dtype=np.float32)
         self.lat = np.asarray(s_root["latitude"], dtype=np.float32)
         self.lon = np.asarray(s_root["longitude"], dtype=np.float32)
+        lat_rad = np.deg2rad(self.lat)
+        lon_rad = np.deg2rad(self.lon)
+        self.sin_lat = np.sin(lat_rad).astype(np.float32)
+        self.cos_lat = np.cos(lat_rad).astype(np.float32)
+        self.sin_lon = np.sin(lon_rad).astype(np.float32)
+        self.cos_lon = np.cos(lon_rad).astype(np.float32)
 
         # 4b. Optional ESA WorldCover fractional land-cover + coast-distance (~32 MB, input-only)
         lc_path = root / "landcover_5km.zarr"
@@ -179,13 +343,14 @@ class RegionalFlashMultimodalDataset:
         ts_ctx_sensor = ts_df["timestamp_utc"] + pd.Timedelta(hours=2)
         ts_tgt_sensor = ts_df["timestamp_utc"] + pd.Timedelta(hours=5)
         ts_noon = ts_ctx_sensor.dt.normalize() + pd.Timedelta(hours=12)
+        self.cerra_unix_s = (ts_df["timestamp_utc"] - epoch).dt.total_seconds().to_numpy(dtype=np.float64)
         self.ctx_unix_s = (ts_ctx_sensor - epoch).dt.total_seconds().to_numpy(dtype=np.float64)
         self.tgt_unix_s = (ts_tgt_sensor - epoch).dt.total_seconds().to_numpy(dtype=np.float64)
         self.noon_unix_s = (ts_noon - epoch).dt.total_seconds().to_numpy(dtype=np.float64)
 
         # 6. Sparse METAR CSR index
         metar_path = root / "metar_obs_plus2h.parquet"
-        self.metar_idx = _MetarIndex(metar_path, self.n_times) if metar_path.exists() else None
+        self.metar_idx = _MetarIndex(metar_path, self.n_times, norm_profile=self.norm_profile) if metar_path.exists() else None
 
         split_mask = (
             (ts_df["split_time"] == split).to_numpy()
@@ -231,8 +396,7 @@ class RegionalFlashMultimodalDataset:
         raw = np.asarray(self.sat_arrays[per][li, y0 : y0 + P, x0 : x0 + P, :], dtype=np.float32)
         vals = np.transpose(raw[..., :11], (2, 0, 1))
         mask = (raw[..., 11:12] > 0.5).transpose(2, 0, 1).astype(np.float32)
-        norm = (vals - SAT_MEAN[:, None, None]) / SAT_STD[:, None, None]
-        norm = np.where(mask > 0.5, np.clip(norm, -5.0, 5.0), 0.0)
+        norm = self.norm_profile.normalize_sat(vals, mask)
         return norm, mask
 
     def _read_radar_pair(self, t0: int, y0: int, x0: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -243,8 +407,8 @@ class RegionalFlashMultimodalDataset:
         seq = np.asarray(self.radar_arr[t0 : t0 + 2, y0 : y0 + P, x0 : x0 + P, :], dtype=np.float32)
         m0 = (seq[0, ..., 1:2] > 0.5).transpose(2, 0, 1).astype(np.float32)
         m1 = (seq[1, ..., 1:2] > 0.5).transpose(2, 0, 1).astype(np.float32)
-        r0 = np.where(m0 > 0.5, np.clip(seq[0, ..., 0:1].transpose(2, 0, 1) / RADAR_SCALE, 0.0, 4.0), 0.0)
-        r1 = np.where(m1 > 0.5, np.clip(seq[1, ..., 0:1].transpose(2, 0, 1) / RADAR_SCALE, 0.0, 4.0), 0.0)
+        r0 = self.norm_profile.normalize_radar(seq[0, ..., 0:1].transpose(2, 0, 1), m0)
+        r1 = self.norm_profile.normalize_radar(seq[1, ..., 0:1].transpose(2, 0, 1), m1)
         return r0, m0, r1, m1
 
     def __len__(self) -> int:
@@ -310,6 +474,15 @@ class RegionalFlashMultimodalDataset:
             [self.time_feats[t0], np.array([lat_norm, lon_norm], dtype=np.float32), solar_8d]
         )  # (14,) float32
 
+        solar_2d = solar_step_insolation_2d(
+            float(self.cerra_unix_s[t0]),
+            self.sin_lat[y0 : y0 + P, x0 : x0 + P],
+            self.cos_lat[y0 : y0 + P, x0 : x0 + P],
+            self.sin_lon[y0 : y0 + P, x0 : x0 + P],
+            self.cos_lon[y0 : y0 + P, x0 : x0 + P],
+            step_hours=float(config.STEP_HOURS),
+        )
+
         sample = {
             "grid_ctx": grid_ctx,
             "grid_tgt": grid_tgt,
@@ -322,6 +495,7 @@ class RegionalFlashMultimodalDataset:
             "metar_mask_ctx": mm0,
             "metar_mask_tgt": mm1,
             "static": static_patch,
+            "solar_2d": solar_2d,
             "global_cond": global_cond,
             "time_idx": np.int64(t0),
             "yx": np.asarray([y0, x0], dtype=np.int64),
@@ -359,6 +533,7 @@ class RegionalFlashSequenceDataset(RegionalFlashMultimodalDataset):
         random_crop: bool | None = None,
         samples_per_epoch: int | None = None,
         seed: int = 42,
+        norm_version: str = DEFAULT_NORM_VERSION,
     ) -> None:
         super().__init__(
             data_dir=data_dir,
@@ -368,6 +543,7 @@ class RegionalFlashSequenceDataset(RegionalFlashMultimodalDataset):
             random_crop=random_crop,
             samples_per_epoch=samples_per_epoch,
             seed=seed,
+            norm_version=norm_version,
         )
         self.max_steps = int(max_steps)
         # Filter anchors so all frames t0 .. t0 + max_steps are valid & in-split
@@ -406,8 +582,7 @@ class RegionalFlashSequenceDataset(RegionalFlashMultimodalDataset):
             raw = np.asarray(self.sat_arrays[p_first][l0 : l0 + L, y0 : y0 + P, x0 : x0 + P, :], dtype=np.float32)
             vals = np.transpose(raw[..., :11], (0, 3, 1, 2))
             mask = (raw[..., 11:12] > 0.5).transpose(0, 3, 1, 2).astype(np.float32)
-            norm = (vals - SAT_MEAN[None, :, None, None]) / SAT_STD[None, :, None, None]
-            norm = np.where(mask > 0.5, np.clip(norm, -5.0, 5.0), 0.0)
+            norm = self.norm_profile.normalize_sat(vals, mask)
             return norm, mask
         s_list, m_list = [], []
         for k in range(L):
@@ -423,7 +598,7 @@ class RegionalFlashSequenceDataset(RegionalFlashMultimodalDataset):
             return z, z
         raw = np.asarray(self.radar_arr[t0 : t0 + L, y0 : y0 + P, x0 : x0 + P, :], dtype=np.float32)
         mask = (raw[..., 1:2] > 0.5).transpose(0, 3, 1, 2).astype(np.float32)
-        rad = np.where(mask > 0.5, np.clip(raw[..., 0:1].transpose(0, 3, 1, 2) / RADAR_SCALE, 0.0, 4.0), 0.0)
+        rad = self.norm_profile.normalize_radar(raw[..., 0:1].transpose(0, 3, 1, 2), mask)
         return rad, mask
 
     def __getitem__(self, idx: int) -> dict[str, np.ndarray]:
@@ -481,6 +656,22 @@ class RegionalFlashSequenceDataset(RegionalFlashMultimodalDataset):
             axis=0,
         )  # (max_steps, 14)
 
+        sl_p = self.sin_lat[y0 : y0 + P, x0 : x0 + P]
+        cl_p = self.cos_lat[y0 : y0 + P, x0 : x0 + P]
+        sn_p = self.sin_lon[y0 : y0 + P, x0 : x0 + P]
+        cn_p = self.cos_lon[y0 : y0 + P, x0 : x0 + P]
+        solar_2d_seq = np.stack(
+            [
+                solar_step_insolation_2d(
+                    float(self.cerra_unix_s[t0 + k]),
+                    sl_p, cl_p, sn_p, cn_p,
+                    step_hours=float(config.STEP_HOURS),
+                )
+                for k in range(self.max_steps)
+            ],
+            axis=0,
+        )  # (max_steps, 3, P, P)
+
         sample = {
             "grid_seq": grid_seq,
             "metar_seq": metar_seq,
@@ -488,6 +679,7 @@ class RegionalFlashSequenceDataset(RegionalFlashMultimodalDataset):
             "radar_mask_seq": rm_seq,
             "metar_mask_seq": metar_mask_seq,
             "static": static_patch,
+            "solar_2d_seq": solar_2d_seq,
             "global_cond_seq": g_cond_seq,
             "time_idx": np.int64(t0),
             "yx": np.asarray([y0, x0], dtype=np.int64),

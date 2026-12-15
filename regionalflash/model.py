@@ -288,6 +288,7 @@ class AtmosphericPatchEmbed(nn.Module):
         embed_dim: int,
         pressure_levels: list[int] | None = None,
         sat_wavelengths_nm: list[float] | None = None,
+        air_attn_heads: int = 1,
     ):
         super().__init__()
         self.patch_size = patch_size
@@ -300,13 +301,17 @@ class AtmosphericPatchEmbed(nn.Module):
 
         d_air = embed_dim // 2
         d_sub = embed_dim // 4
+        self.air_attn_heads = int(air_attn_heads)
+        assert d_air % self.air_attn_heads == 0, f"d_air={d_air} not divisible by air_attn_heads={self.air_attn_heads}"
 
         # --- 1. 3D Upper-Air: (5 vars, L=10, H, W) -> vertical-spatial Conv3d + log-pressure emb ---
         self.air_conv3d = nn.Conv3d(5, d_air, kernel_size=(3, ph, pw), stride=(1, ph, pw), padding=(1, 0, 0))
         self.register_buffer("level_emb", _sinusoidal_1d_emb([float(p) for p in self.levels], d_air), persistent=False)
         self.level_proj = nn.Linear(d_air, d_air)
-        # Learned vertical attention pooling over L=10 pressure levels -> 1 rich column vector
-        self.air_attn_score = nn.Linear(d_air, 1)
+        # Learned vertical attention pooling over L=10 pressure levels -> 1 rich column vector.
+        # air_attn_heads==1 preserves legacy single-head softmax; >1 uses multi-head + 0.25/L floor
+        # so every pressure level stays alive and heads specialize across vertical atmospheric layers.
+        self.air_attn_score = nn.Linear(d_air, self.air_attn_heads)
         self.air_out = nn.Linear(d_air, d_air)
 
         # --- 2. Shared Physical Variable-Family Embeddings (Surface CERRA + METAR) ---
@@ -398,8 +403,16 @@ class AtmosphericPatchEmbed(nn.Module):
         air_tok = air_feat.reshape(BT, d_air, L, N).permute(0, 3, 2, 1)  # (BT, N, L, d_air)
         lvl_e = self.level_proj(self.level_emb.to(air_tok.dtype))        # (L, d_air)
         air_tok = air_tok + lvl_e.view(1, 1, L, d_air)
-        attn_w = torch.softmax(self.air_attn_score(air_tok), dim=2)      # (BT, N, L, 1)
-        tok_air = self.air_out((air_tok * attn_w).sum(dim=2))            # (BT, N, d_air)
+        if self.air_attn_heads == 1:
+            attn_w = torch.softmax(self.air_attn_score(air_tok), dim=2)  # (BT, N, L, 1)
+            air_pooled = (air_tok * attn_w).sum(dim=2)                   # (BT, N, d_air)
+        else:
+            H_v = self.air_attn_heads
+            Dh = d_air // H_v
+            scores = self.air_attn_score(air_tok)                        # (BT, N, L, H_v)
+            attn_w = (0.25 / float(L)) + 0.75 * torch.softmax(scores, dim=2)
+            air_pooled = (air_tok.reshape(BT, N, L, H_v, Dh) * attn_w.unsqueeze(-1)).sum(dim=2).reshape(BT, N, d_air)
+        tok_air = self.air_out(air_pooled)                               # (BT, N, d_air)
 
         # 2. CERRA surface & METAR sharing physical variable-family embeddings (+ unique per-channel emb)
         sfc_emb = self.var_family_emb(self.sfc_var_ids) + self.sfc_ch_emb.weight
@@ -539,6 +552,44 @@ class LandCoverEmbed(nn.Module):
         tok = self.to_tokens(h).flatten(2).transpose(1, 2)  # (B, Hp*Wp, D)
         pix = self.to_metar(h)  # (B, metar_head_dim, H, W)
         return tok, pix
+
+
+class Solar2DEmbed(nn.Module):
+    """Per-pixel 2D TOA solar insolation embedding (zero-initialized outputs).
+
+    Takes `(B, c_solar_2d, H, W)` — e.g. 3 channels `[insol(t0), insol(t0+1.5h), insol(t0+3h)]` —
+    providing exact per-pixel solar forcing across large (e.g. 2,816 km) tiles instead of a single
+    tile-center scalar. Produces zero-initialized residual embeddings:
+      1. `tok_f0`, `tok_f1`: `(B, Hp * Wp, embed_dim)` added to frame 0 (t0) & frame 1 (t0+3h) tokens.
+      2. `pix_emb`: `(B, metar_head_dim, H, W)` added at full 5.5 km resolution inside `head_metar`.
+    Because all output projections start at zero, this module plugs straight onto pretrained
+    v1/v2/v3 checkpoints with bit-for-bit identical predictions at step 0, and trains cleanly from scratch.
+    """
+
+    def __init__(
+        self,
+        c_solar_2d: int,
+        patch_size: tuple[int, int, int],
+        embed_dim: int,
+        metar_head_dim: int,
+        hidden_dim: int = 32,
+    ):
+        super().__init__()
+        _, ph, pw = patch_size
+        self.enc = nn.Sequential(
+            nn.Conv2d(c_solar_2d, hidden_dim, kernel_size=1),
+            nn.GELU(),
+        )
+        self.to_tokens_f0 = nn.Conv2d(hidden_dim, embed_dim, kernel_size=(ph, pw), stride=(ph, pw))
+        self.to_tokens_f1 = nn.Conv2d(hidden_dim, embed_dim, kernel_size=(ph, pw), stride=(ph, pw))
+        self.to_metar = nn.Conv2d(hidden_dim, metar_head_dim, kernel_size=1)
+
+    def forward(self, solar_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        h = self.enc(solar_2d)  # (B, hidden, H, W)
+        tok_f0 = self.to_tokens_f0(h).flatten(2).transpose(1, 2)  # (B, Hp*Wp, D)
+        tok_f1 = self.to_tokens_f1(h).flatten(2).transpose(1, 2)  # (B, Hp*Wp, D)
+        pix = self.to_metar(h)  # (B, metar_head_dim, H, W)
+        return tok_f0, tok_f1, pix
 
 
 class ConvGRUCell(nn.Module):
@@ -715,6 +766,18 @@ def infer_metar_head_type(state_dict: dict[str, torch.Tensor]) -> str:
     return "conv"
 
 
+def infer_solar_2d_channels(state_dict: dict[str, torch.Tensor]) -> int:
+    """Detect whether a checkpoint includes `Solar2DEmbed` and return its input channel count (0 if absent)."""
+    w = state_dict.get("solar_embed.enc.0.weight")
+    return int(w.shape[1]) if w is not None else 0
+
+
+def infer_air_attn_heads(state_dict: dict[str, torch.Tensor]) -> int:
+    """Detect the number of vertical attention pooling heads in `AtmosphericPatchEmbed.air_attn_score`."""
+    w = state_dict.get("patch_embed.air_attn_score.weight")
+    return int(w.shape[0]) if w is not None else 1
+
+
 # ==============================================================================
 # 4. Full RegionalFlash JiT-3D Model (T = 2: 1 Conditional + 1 Noisy Target)
 # ==============================================================================
@@ -755,11 +818,15 @@ class RegionalFlashJiT3D(nn.Module):
         isolate_metar_grad: bool = True,
         metar_trunk_grad_scale: float | None = None,
         c_landcover: int = 0,
+        c_solar_2d: int = 0,
+        air_attn_heads: int = 1,
     ):
         super().__init__()
         self.c_grid_out = c_grid_out
         self.c_metar_out = c_metar_out
         self.c_landcover = int(c_landcover)
+        self.c_solar_2d = int(c_solar_2d)
+        self.air_attn_heads = int(air_attn_heads)
         self.c_in = c_grid_out + c_metar_out + c_cond_extra
         self.patch_size = patch_size
         self.embed_dim = embed_dim
@@ -780,10 +847,14 @@ class RegionalFlashJiT3D(nn.Module):
         self.tokens_per_frame = self.grid_h * self.grid_w
         seq_len = self.grid_t * self.tokens_per_frame
 
-        self.patch_embed = AtmosphericPatchEmbed(patch_size, embed_dim)
+        self.patch_embed = AtmosphericPatchEmbed(patch_size, embed_dim, air_attn_heads=self.air_attn_heads)
         self.landcover_embed = (
             LandCoverEmbed(c_landcover, patch_size, embed_dim, metar_head_dim)
             if c_landcover > 0 else None
+        )
+        self.solar_embed = (
+            Solar2DEmbed(c_solar_2d, patch_size, embed_dim, metar_head_dim)
+            if c_solar_2d > 0 else None
         )
         self.rope = RoPE3D(embed_dim // num_heads, max_t=4, max_h=self.grid_h * 2, max_w=self.grid_w * 2)
 
@@ -872,12 +943,19 @@ class RegionalFlashJiT3D(nn.Module):
         nn.init.zeros_(self.head_grid.air_out.bias)
         nn.init.zeros_(self.head_grid.head_2d.linear.weight)
         nn.init.zeros_(self.head_grid.head_2d.linear.bias)
-        # Zero-init LandCoverEmbed output projections for seamless warm-start fine-tuning
+        # Zero-init LandCoverEmbed & Solar2DEmbed output projections for seamless warm-start fine-tuning
         if self.landcover_embed is not None:
             nn.init.zeros_(self.landcover_embed.to_tokens.weight)
             nn.init.zeros_(self.landcover_embed.to_tokens.bias)
             nn.init.zeros_(self.landcover_embed.to_metar.weight)
             nn.init.zeros_(self.landcover_embed.to_metar.bias)
+        if self.solar_embed is not None:
+            nn.init.zeros_(self.solar_embed.to_tokens_f0.weight)
+            nn.init.zeros_(self.solar_embed.to_tokens_f0.bias)
+            nn.init.zeros_(self.solar_embed.to_tokens_f1.weight)
+            nn.init.zeros_(self.solar_embed.to_tokens_f1.bias)
+            nn.init.zeros_(self.solar_embed.to_metar.weight)
+            nn.init.zeros_(self.solar_embed.to_metar.bias)
 
     def _sinusoidal_time_emb(self, t: torch.Tensor) -> torch.Tensor:
         half = self.time_emb_dim // 2
@@ -894,6 +972,7 @@ class RegionalFlashJiT3D(nn.Module):
         ctx_metar_mask: torch.Tensor,
         static: torch.Tensor,
         landcover: torch.Tensor | None = None,
+        solar_2d: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Args:
@@ -904,6 +983,7 @@ class RegionalFlashJiT3D(nn.Module):
             ctx_metar_mask: (B, 1, H, W) binary valid station mask in context
             static:         (B, 6, H, W) normalized static terrain + coords
             landcover:      optional (B, c_landcover, H, W) input-only fractional land cover + coast dist
+            solar_2d:       optional (B, c_solar_2d, H, W) per-pixel 2D TOA solar insolation [t0, t0+1.5h, t0+3h]
         Returns:
             pred_grid:  (B, 69, H, W)
             pred_metar: (B, 6, H, W)
@@ -916,10 +996,15 @@ class RegionalFlashJiT3D(nn.Module):
         c = self.context_mlp(torch.cat([global_cond[:, :-1], t_emb], dim=-1))
 
         tokens = self.patch_embed(x_in)  # (B, 2 * Hp * Wp, D)
-        land_pix = None
+        aux_pix = None
         if self.landcover_embed is not None and landcover is not None:
             land_tok, land_pix = self.landcover_embed(landcover)
             tokens = tokens + torch.cat([land_tok, land_tok], dim=1)
+            aux_pix = land_pix
+        if self.solar_embed is not None and solar_2d is not None:
+            sol_f0, sol_f1, sol_pix = self.solar_embed(solar_2d)
+            tokens = tokens + torch.cat([sol_f0, sol_f1], dim=1)
+            aux_pix = sol_pix if aux_pix is None else (aux_pix + sol_pix)
         Hp, Wp = H // self.patch_size[1], W // self.patch_size[2]
 
         ctx_noise_scale = None
@@ -952,7 +1037,7 @@ class RegionalFlashJiT3D(nn.Module):
                 ctx_metar_mask,
                 static,
                 global_cond=global_cond,
-                land_feat=land_pix,
+                land_feat=aux_pix,
             )
         else:
             if s <= 0.0:
@@ -961,5 +1046,5 @@ class RegionalFlashJiT3D(nn.Module):
                 metar_tokens = target_tokens
             else:
                 metar_tokens = s * target_tokens + (1.0 - s) * target_tokens.detach()
-            pred_metar = self.head_metar(metar_tokens, ctx_metar, noisy_metar, ctx_metar_mask, static, land_feat=land_pix)
+            pred_metar = self.head_metar(metar_tokens, ctx_metar, noisy_metar, ctx_metar_mask, static, land_feat=aux_pix)
         return pred_grid, pred_metar

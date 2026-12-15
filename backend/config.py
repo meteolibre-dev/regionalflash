@@ -27,11 +27,11 @@ class GCPConfig(BaseModel):
 class ModelConfig(BaseModel):
     model_gcs_path: str = (
         "gs://eumetsat_mtg_preprocess/regionalflash/assets/"
-        "jit3d_W1024_D12_LC_v3_8yr_convgru_512_joint_ep12_last_ema_bf16.safetensors"
+        "jit3d_W1024_D12_LC_v51_8yr_fvloss_512_ep30_detached_ema_bf16.safetensors"
     )
     model_config_gcs_path: str = (
         "gs://eumetsat_mtg_preprocess/regionalflash/assets/"
-        "jit3d_W1024_D12_LC_v3_8yr_convgru_512_joint_ep12_last_config.json"
+        "jit3d_W1024_D12_LC_v51_8yr_fvloss_512_ep30_detached_config.json"
     )
     model_path: str = "/tmp/regionalflash_cache/model_ema_bf16.safetensors"
     model_config_path: str = "/tmp/regionalflash_cache/model_config.json"
@@ -40,7 +40,9 @@ class ModelConfig(BaseModel):
     t_power: float = 1.0
     lead_steps: int = 16  # 16 x 3h = 48h
     tile_batch_size: int = 9
-    stride: int = 0  # 0 = auto (3/4 of tile_size)
+    stride: int = 0  # 0 = auto (~3/4 of tile_size shifted off multiples of patch_xy)
+    patch_dither: bool = True
+    final_step_shifts: int = 2  # 1, 2 (+1 NFE diagonal half-patch), or 4 (+3 NFEs 2x2)
     seed: int = 42
 
 
@@ -80,12 +82,12 @@ class Config(BaseModel):
                 model_gcs_path=os.getenv(
                     "MODEL_GCS_PATH",
                     "gs://eumetsat_mtg_preprocess/regionalflash/assets/"
-                    "jit3d_W1024_D12_LC_v3_8yr_convgru_512_joint_ep12_last_ema_bf16.safetensors",
+                    "jit3d_W1024_D12_LC_v51_8yr_fvloss_512_ep30_detached_ema_bf16.safetensors",
                 ),
                 model_config_gcs_path=os.getenv(
                     "MODEL_CONFIG_GCS_PATH",
                     "gs://eumetsat_mtg_preprocess/regionalflash/assets/"
-                    "jit3d_W1024_D12_LC_v3_8yr_convgru_512_joint_ep12_last_config.json",
+                    "jit3d_W1024_D12_LC_v51_8yr_fvloss_512_ep30_detached_config.json",
                 ),
                 model_path=os.getenv("MODEL_PATH", "/tmp/regionalflash_cache/model_ema_bf16.safetensors"),
                 model_config_path=os.getenv("MODEL_CONFIG_PATH", "/tmp/regionalflash_cache/model_config.json"),
@@ -95,6 +97,8 @@ class Config(BaseModel):
                 lead_steps=int(os.getenv("LEAD_STEPS", "16")),
                 tile_batch_size=int(os.getenv("TILE_BATCH_SIZE", "9")),
                 stride=int(os.getenv("TILE_STRIDE", "0")),
+                patch_dither=os.getenv("PATCH_DITHER", "true").strip().lower() not in ("0", "false", "no"),
+                final_step_shifts=int(os.getenv("FINAL_STEP_SHIFTS", "2")),
                 seed=int(os.getenv("SEED", "42")),
             ),
             cog=COGConfig(

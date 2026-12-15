@@ -6,7 +6,9 @@ data/
 runs/
 outputs/
 assets/
+checkpoints/
 eval_cevenol/
+eval_cevenol_*/
 live_forecast/
 *.log
 *.h5
