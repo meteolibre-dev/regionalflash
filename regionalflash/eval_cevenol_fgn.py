@@ -25,7 +25,13 @@ from .dataset import RegionalFlashMultimodalDataset, get_norm_profile, load_cerr
 from .eval_cevenol import _csi, _plot_grid, _read_region_frame
 from .fgn import sample_tiled_europe_fgn
 from .flow import default_tile_stride, project_ar_feedback
-from .model import RegionalFlashFGN3D, infer_air_attn_heads, infer_metar_head_type, infer_solar_2d_channels
+from .model import (
+    RegionalFlashFGN3D,
+    infer_air_attn_heads,
+    infer_conv_refiner_dim,
+    infer_metar_head_type,
+    infer_solar_2d_channels,
+)
 
 log = logging.getLogger("regionalflash.eval_cevenol_fgn")
 
@@ -61,8 +67,9 @@ def main() -> None:
     c_landcover = int(lc_w.shape[1]) if lc_w is not None else 0
     c_solar_2d = infer_solar_2d_channels(ema_sd)
     air_attn_heads = infer_air_attn_heads(ema_sd)
+    conv_refiner_dim = infer_conv_refiner_dim(ema_sd)
     global_noise_dim = int(c_args.get("global_noise_dim", 32))
-    spatial_noise_ch = int(c_args.get("spatial_noise_ch", 4))
+    spatial_noise_ch = int(c_args.get("spatial_noise_ch", 0))
     spatial_noise_stride = int(c_args.get("spatial_noise_stride", 8))
     norm_version = str(c_args.get("norm_version", "v4"))
     norm_profile = get_norm_profile(norm_version)
@@ -80,6 +87,7 @@ def main() -> None:
         c_landcover=c_landcover,
         c_solar_2d=c_solar_2d,
         air_attn_heads=air_attn_heads,
+        conv_refiner_dim=conv_refiner_dim,
     ).to(device)
     model.load_state_dict(ema_sd, strict=True)
     model.eval()
@@ -93,9 +101,9 @@ def main() -> None:
         if norm_profile.tendency_norm else None
     )
     log.info(
-        "Loaded FGN EMA %s (epoch=%s, best_val=%.4f, tile=%d, stride=%d, z_g=%d, z_s=%d@s%d, air_heads=%d, norm=%s)",
+        "Loaded FGN EMA %s (epoch=%s, best_val=%.4f, tile=%d, stride=%d, z_g=%d, z_s=%d@s%d, refiner=%d, air_heads=%d, norm=%s)",
         args.ckpt, ckpt.get("epoch"), ckpt.get("best_val", float("nan")),
-        tile_size, stride, global_noise_dim, spatial_noise_ch, spatial_noise_stride, air_attn_heads, norm_profile.version,
+        tile_size, stride, global_noise_dim, spatial_noise_ch, spatial_noise_stride, conv_refiner_dim, air_attn_heads, norm_profile.version,
     )
 
     ds = RegionalFlashMultimodalDataset(

@@ -778,6 +778,12 @@ def infer_air_attn_heads(state_dict: dict[str, torch.Tensor]) -> int:
     return int(w.shape[0]) if w is not None else 1
 
 
+def infer_conv_refiner_dim(state_dict: dict[str, torch.Tensor]) -> int:
+    """Detect whether a FGN checkpoint includes `GridConvRefiner` and return its hidden width (0 if absent)."""
+    w = state_dict.get("grid_refiner.conv1.weight")
+    return int(w.shape[0]) if w is not None else 0
+
+
 # ==============================================================================
 # 4. Full RegionalFlash JiT-3D Model (T = 2: 1 Conditional + 1 Noisy Target)
 # ==============================================================================
@@ -889,6 +895,15 @@ class RegionalFlashJiT3D(nn.Module):
             n_levels=len(config.PRESSURE_LEVELS_HPA),
             n_air_vars=len(config.CERRA_PL_VARS),
             n_2d_channels=c_grid_out - len(config.PRESSURE_LEVELS_HPA) * len(config.CERRA_PL_VARS),
+        )
+        self.grid_refiner = (
+            GridConvRefiner(
+                c_grid=c_grid_out,
+                c_static=c_static,
+                embed_dim=embed_dim,
+                hidden_dim=self.conv_refiner_dim,
+            )
+            if self.conv_refiner_dim > 0 else None
         )
         if self.metar_head_type == "convgru":
             self.head_metar = ConvGRUMetarHead(
@@ -1091,6 +1106,43 @@ class SpatialNoiseEmbed(nn.Module):
         return tok, pix
 
 
+class GridConvRefiner(nn.Module):
+    """Lightweight 3x3 pixel-space residual Conv refiner after `StructuredGridDecoder`.
+
+    Couples adjacent 8x8 ViT patches at full 5.5 km resolution with replicate padding
+    (zero tile-edge seams), static topography/coastline conditioning, and global functional
+    noise FiLM modulation. Output conv is zero-initialized so training starts at identity.
+    """
+
+    def __init__(
+        self,
+        c_grid: int = 69,
+        c_static: int = 6,
+        embed_dim: int = 1024,
+        hidden_dim: int = 128,
+    ):
+        super().__init__()
+        self.hidden_dim = int(hidden_dim)
+        self.conv1 = nn.Conv2d(c_grid + c_static, hidden_dim, kernel_size=3, padding=1, padding_mode="replicate")
+        self.norm1 = nn.GroupNorm(8, hidden_dim)
+        self.film1 = nn.Linear(embed_dim, 2 * hidden_dim)
+        self.conv2 = nn.Conv2d(hidden_dim, hidden_dim, kernel_size=3, padding=1, padding_mode="replicate")
+        self.norm2 = nn.GroupNorm(8, hidden_dim)
+        self.film2 = nn.Linear(embed_dim, 2 * hidden_dim)
+        self.conv_out = nn.Conv2d(hidden_dim, c_grid, kernel_size=3, padding=1, padding_mode="replicate")
+        self.act = nn.SiLU()
+
+    def forward(self, pred_grid: torch.Tensor, static: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+        x = torch.cat([pred_grid, static.to(pred_grid.dtype)], dim=1)
+        h = self.norm1(self.conv1(x))
+        s1, b1 = self.film1(c).to(h.dtype).unsqueeze(-1).unsqueeze(-1).chunk(2, dim=1)
+        h = self.act(h * (1.0 + s1) + b1)
+        h = self.norm2(self.conv2(h))
+        s2, b2 = self.film2(c).to(h.dtype).unsqueeze(-1).unsqueeze(-1).chunk(2, dim=1)
+        h = self.act(h * (1.0 + s2) + b2)
+        return pred_grid + self.conv_out(h)
+
+
 class RegionalFlashFGN3D(nn.Module):
     """1-step 2-frame-history Functional Generative Network (WeatherNext 2-style FGN).
 
@@ -1132,6 +1184,7 @@ class RegionalFlashFGN3D(nn.Module):
         c_landcover: int = 7,
         c_solar_2d: int = 3,
         air_attn_heads: int = 8,
+        conv_refiner_dim: int = 0,
     ):
         super().__init__()
         self.c_grid_out = c_grid_out
@@ -1139,6 +1192,7 @@ class RegionalFlashFGN3D(nn.Module):
         self.c_landcover = int(c_landcover)
         self.c_solar_2d = int(c_solar_2d)
         self.air_attn_heads = int(air_attn_heads)
+        self.conv_refiner_dim = int(conv_refiner_dim)
         self.global_cond_dim = int(global_cond_dim)
         self.global_noise_dim = int(global_noise_dim)
         self.spatial_noise_ch = int(spatial_noise_ch)
@@ -1202,6 +1256,15 @@ class RegionalFlashFGN3D(nn.Module):
             n_air_vars=len(config.CERRA_PL_VARS),
             n_2d_channels=c_grid_out - len(config.PRESSURE_LEVELS_HPA) * len(config.CERRA_PL_VARS),
         )
+        self.grid_refiner = (
+            GridConvRefiner(
+                c_grid=c_grid_out,
+                c_static=c_static,
+                embed_dim=embed_dim,
+                hidden_dim=self.conv_refiner_dim,
+            )
+            if self.conv_refiner_dim > 0 else None
+        )
         if self.metar_head_type == "convgru":
             self.head_metar = ConvGRUMetarHead(
                 patch_size=patch_size,
@@ -1241,18 +1304,33 @@ class RegionalFlashFGN3D(nn.Module):
                         nn.init.zeros_(m.bias)
             if self.head_metar.frame_emb is not None:
                 nn.init.trunc_normal_(self.head_metar.frame_emb.weight, std=0.02)
-        # Small non-zero AdaLN & head init (NOT exact zero!) so two FGN noise draws (X1, X2)
-        # differ immediately on step 1 and Fair CRPS's repulsive spread term -0.5*|X1 - X2|
-        # has clean non-zero symmetry-breaking gradients from iteration 1.
+        # Non-zero functional noise pathway init (NOT AdaLN-Zero!) so two FGN noise draws (X1, X2)
+        # have healthy ~0.02-0.05 initial spread and strong grad(z_global) from step 1.
+        if self.spatial_noise_ch == 0:
+            for m in self.context_mlp.modules():
+                if isinstance(m, nn.Linear):
+                    nn.init.xavier_uniform_(m.weight)
+                    if m.bias is not None:
+                        nn.init.zeros_(m.bias)
+            adaln_init_std = 0.02
+        else:
+            adaln_init_std = 0.005
         for blk in self.blocks:
-            nn.init.trunc_normal_(blk.adaln.up.weight, std=0.005)
+            nn.init.trunc_normal_(blk.adaln.up.weight, std=adaln_init_std)
             nn.init.zeros_(blk.adaln.up.bias)
-        nn.init.trunc_normal_(self.adaLN_final.up.weight, std=0.005)
+        nn.init.trunc_normal_(self.adaLN_final.up.weight, std=adaln_init_std)
         nn.init.zeros_(self.adaLN_final.up.bias)
-        nn.init.trunc_normal_(self.head_grid.air_out.weight, std=0.01)
+        nn.init.trunc_normal_(self.head_grid.air_out.weight, std=0.02 if self.spatial_noise_ch == 0 else 0.01)
         nn.init.zeros_(self.head_grid.air_out.bias)
-        nn.init.trunc_normal_(self.head_grid.head_2d.linear.weight, std=0.01)
+        nn.init.trunc_normal_(self.head_grid.head_2d.linear.weight, std=0.02 if self.spatial_noise_ch == 0 else 0.01)
         nn.init.zeros_(self.head_grid.head_2d.linear.bias)
+        if self.grid_refiner is not None:
+            nn.init.trunc_normal_(self.grid_refiner.film1.weight, std=0.01)
+            nn.init.zeros_(self.grid_refiner.film1.bias)
+            nn.init.trunc_normal_(self.grid_refiner.film2.weight, std=0.01)
+            nn.init.zeros_(self.grid_refiner.film2.bias)
+            nn.init.zeros_(self.grid_refiner.conv_out.weight)
+            nn.init.zeros_(self.grid_refiner.conv_out.bias)
         if self.landcover_embed is not None:
             nn.init.zeros_(self.landcover_embed.to_tokens.weight)
             nn.init.zeros_(self.landcover_embed.to_tokens.bias)
@@ -1313,6 +1391,8 @@ class RegionalFlashFGN3D(nn.Module):
 
         target_tokens = tokens[:, n_tpf:, :]
         pred_grid = self.head_grid(target_tokens, H=H, W=W)
+        if self.grid_refiner is not None:
+            pred_grid = self.grid_refiner(pred_grid, static, c)
 
         s = self.metar_trunk_grad_scale
         if self.metar_head_type == "convgru":

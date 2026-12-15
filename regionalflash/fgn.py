@@ -101,6 +101,47 @@ def fair_crps_components(
     return crps, spread
 
 
+def spatial_gradient_fair_crps(
+    preds: torch.Tensor,
+    target: torch.Tensor,
+    mask: torch.Tensor | None = None,
+    ch_weights: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Strictly proper Fair CRPS on 1-pixel horizontal & vertical spatial differences (dx, dy).
+
+    Scores the joint distribution of adjacent-pixel transitions, which:
+      - Directly crushes 8x8 ViT patch-boundary discontinuities,
+      - Preserves sharp convective radar edges & cloud filaments without shrinking 95%-zero radar,
+      - Masks both endpoints (mask[..., 1:] * mask[..., :-1]) so FOV borders never inject false edges.
+    """
+    p = preds.float()
+    t = target.float()
+    dx_p = p[..., :, 1:] - p[..., :, :-1]
+    dx_t = t[..., :, 1:] - t[..., :, :-1]
+    dy_p = p[..., 1:, :] - p[..., :-1, :]
+    dy_t = t[..., 1:, :] - t[..., :-1, :]
+
+    crps_dx, _ = fair_crps_components(dx_p, dx_t)
+    crps_dy, _ = fair_crps_components(dy_p, dy_t)
+
+    if mask is not None:
+        m = mask.float()
+        mx = m[..., :, 1:] * m[..., :, :-1]
+        my = m[..., 1:, :] * m[..., :-1, :]
+        c = p.shape[2]
+        lx = (crps_dx * mx).sum() / (mx.sum() * c).clamp(min=1.0)
+        ly = (crps_dy * my).sum() / (my.sum() * c).clamp(min=1.0)
+        return 0.5 * (lx + ly)
+
+    if ch_weights is not None:
+        w = ch_weights.float()
+        lx = (crps_dx.mean(dim=(0, 2, 3)) * w).mean()
+        ly = (crps_dy.mean(dim=(0, 2, 3)) * w).mean()
+        return 0.5 * (lx + ly)
+
+    return 0.5 * (crps_dx.mean() + crps_dy.mean())
+
+
 def fgn_trainer_step(
     model: torch.nn.Module,
     batch: dict[str, torch.Tensor],
@@ -121,6 +162,9 @@ def fgn_trainer_step(
     fv_sat_weight: float = 0.0,
     fv_alpha: float = 10.0,
     fv_scale: float = 0.4,
+    grad_crps_cerra_weight: float = 0.0,
+    grad_crps_sat_weight: float = 0.0,
+    grad_crps_radar_weight: float = 0.0,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """One 1-step FGN Fair CRPS training step on a 2-frame-history `(t-3h, t) -> (t+3h)` batch."""
     grid_prev = batch["grid_prev"].to(device, non_blocking=True)
@@ -265,6 +309,26 @@ def fgn_trainer_step(
     loss_radar = (crps_r * rad_m).sum() / rad_denom
     spread_radar = (spr_r * rad_m).sum() / rad_denom
 
+    # Optional strictly proper spatial-gradient Fair CRPS (dx, dy) for cross-patch coherence & sharpness
+    if grad_crps_cerra_weight > 0.0:
+        gcrps_cerra = spatial_gradient_fair_crps(
+            pred_grid[:, :, :C_CERRA], x0_grid[:, :C_CERRA], mask=None, ch_weights=cerra_ch_weights
+        )
+    else:
+        gcrps_cerra = loss_cerra.new_zeros(())
+    if grad_crps_sat_weight > 0.0:
+        gcrps_sat = spatial_gradient_fair_crps(
+            pred_grid[:, :, C_CERRA : C_CERRA + C_SAT], x0_grid[:, C_CERRA : C_CERRA + C_SAT], mask=sat_m
+        )
+    else:
+        gcrps_sat = loss_sat.new_zeros(())
+    if grad_crps_radar_weight > 0.0:
+        gcrps_radar = spatial_gradient_fair_crps(
+            pred_grid[:, :, C_CERRA + C_SAT :], x0_grid[:, C_CERRA + C_SAT :], mask=rad_m
+        )
+    else:
+        gcrps_radar = loss_radar.new_zeros(())
+
     # 4. METAR sparse airport Fair CRPS (6 ch, station-count area-scaled weighted)
     met_m = met_m_tgt.float()
     crps_m, spr_m = fair_crps_components(pred_metar, x0_metar)
@@ -279,12 +343,18 @@ def fgn_trainer_step(
         loss_metar = (crps_m * met_m).sum() / met_m.sum().clamp(min=1.0)
     spread_metar = (spr_m * met_m).sum() / met_m.sum().clamp(min=1.0)
 
+    loss_grad_total = (
+        float(grad_crps_cerra_weight) * gcrps_cerra
+        + float(grad_crps_sat_weight) * gcrps_sat
+        + float(grad_crps_radar_weight) * gcrps_radar
+    )
     total_loss = (
         loss_cerra
         + float(sat_loss_weight) * loss_sat
         + float(fv_sat_weight) * f_sat
         + float(radar_loss_weight) * loss_radar
         + float(metar_loss_weight) * loss_metar
+        + loss_grad_total
     )
 
     metrics = {
@@ -293,6 +363,9 @@ def fgn_trainer_step(
         "crps_sat": float(loss_sat.detach().item()),
         "crps_radar": float(loss_radar.detach().item()),
         "crps_metar": float(loss_metar.detach().item()),
+        "gcrps_cerra": float(gcrps_cerra.detach().item()),
+        "gcrps_sat": float(gcrps_sat.detach().item()),
+        "gcrps_radar": float(gcrps_radar.detach().item()),
         "f_sat": float(f_sat.detach().item()),
         "spr_cerra": float(spread_cerra.detach().item()),
         "spr_sat": float(spread_sat.detach().item()),

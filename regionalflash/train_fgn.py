@@ -53,6 +53,9 @@ def evaluate_fgn(
     norm_profile: ObsNormProfile | None = None,
     sat_loss_weight: float = 0.6,
     radar_loss_weight: float = 0.5,
+    grad_crps_cerra_weight: float = 0.0,
+    grad_crps_sat_weight: float = 0.0,
+    grad_crps_radar_weight: float = 0.0,
 ) -> dict[str, float]:
     model.eval()
     sums: dict[str, float] = {}
@@ -91,6 +94,9 @@ def evaluate_fgn(
                 cerra_delta_scale=cerra_delta_scale,
                 metar_delta_scale=metar_delta_scale,
                 fv_sat_weight=0.0,
+                grad_crps_cerra_weight=grad_crps_cerra_weight,
+                grad_crps_sat_weight=grad_crps_sat_weight,
+                grad_crps_radar_weight=grad_crps_radar_weight,
             )
         for k, v in metrics.items():
             sums[k] = sums.get(k, 0.0) + v
@@ -222,8 +228,9 @@ def main() -> None:
     p.add_argument("--air-attn-heads", type=int, default=8)
     p.add_argument("--patch-xy", type=int, default=8)
     p.add_argument("--global-noise-dim", type=int, default=32)
-    p.add_argument("--spatial-noise-ch", type=int, default=4)
+    p.add_argument("--spatial-noise-ch", type=int, default=0)
     p.add_argument("--spatial-noise-stride", type=int, default=8)
+    p.add_argument("--conv-refiner-dim", type=int, default=128, help="Hidden width of 3x3 pixel Conv refiner after unpatchify (0=off)")
     p.add_argument("--n-ensemble", type=int, default=2, help="Ensemble draws M per sample for unbiased Fair CRPS")
     p.add_argument("--metar-head-type", choices=["convgru", "conv"], default="convgru")
     p.add_argument("--metar-head-layers", type=int, default=2)
@@ -234,6 +241,9 @@ def main() -> None:
     p.add_argument("--sat-loss-weight", type=float, default=0.6)
     p.add_argument("--radar-loss-weight", type=float, default=0.5)
     p.add_argument("--t2m-loss-weight", type=float, default=1.0)
+    p.add_argument("--grad-crps-cerra-weight", type=float, default=0.25, help="Spatial-gradient Fair CRPS weight on CERRA")
+    p.add_argument("--grad-crps-sat-weight", type=float, default=0.40, help="Spatial-gradient Fair CRPS weight on SatWeave")
+    p.add_argument("--grad-crps-radar-weight", type=float, default=0.30, help="Spatial-gradient Fair CRPS weight on OPERA Radar")
     p.add_argument("--fv-sat-weight", type=float, default=0.0, help="Optional Sat-only ortho-FFT sharpness weight (0.0 = pure Fair CRPS)")
     p.add_argument("--num-workers", type=int, default=12)
     p.add_argument("--prefetch-factor", type=int, default=1)
@@ -319,13 +329,14 @@ def main() -> None:
         c_landcover=c_landcover,
         c_solar_2d=c_solar_2d,
         air_attn_heads=args.air_attn_heads,
+        conv_refiner_dim=args.conv_refiner_dim,
     ).to(device)
 
     n_params = sum(p.numel() for p in model.parameters()) / 1e6
     log.info(
-        "RegionalFlashFGN3D: %.2fM params (img=%d, dim=%d, depth=%d, heads=%d, air_heads=%d, z_global=%d, z_spatial=%d@s%d, M=%d, landcover=%d, solar_2d=%d, metar=%s/%dL, s=%.2f)",
+        "RegionalFlashFGN3D: %.2fM params (img=%d, dim=%d, depth=%d, heads=%d, air_heads=%d, z_global=%d, z_spatial=%d@s%d, refiner=%d, M=%d, landcover=%d, solar_2d=%d, metar=%s/%dL, s=%.2f)",
         n_params, args.img_size, args.embed_dim, args.depth, args.num_heads, args.air_attn_heads,
-        args.global_noise_dim, args.spatial_noise_ch, args.spatial_noise_stride, args.n_ensemble,
+        args.global_noise_dim, args.spatial_noise_ch, args.spatial_noise_stride, args.conv_refiner_dim, args.n_ensemble,
         c_landcover, c_solar_2d, args.metar_head_type, args.metar_head_layers, model.metar_trunk_grad_scale,
     )
 
@@ -371,8 +382,9 @@ def main() -> None:
         if norm_profile.tendency_norm else None
     )
     log.info(
-        "Fair CRPS weights: cerra=1.00 (t2m_w=%.2f), sat=%.2f (fv_sat=%.2f), radar=%.2f, metar=1.00",
-        args.t2m_loss_weight, args.sat_loss_weight, args.fv_sat_weight, args.radar_loss_weight,
+        "Fair CRPS weights: cerra=1.00 (t2m_w=%.2f, g=%.2f), sat=%.2f (g=%.2f, fv=%.2f), radar=%.2f (g=%.2f), metar=1.00",
+        args.t2m_loss_weight, args.grad_crps_cerra_weight, args.sat_loss_weight, args.grad_crps_sat_weight,
+        args.fv_sat_weight, args.radar_loss_weight, args.grad_crps_radar_weight,
     )
     t2m_std = float(train_ds.cerra_std[config.DYN_CHANNELS.index("t2m"), 0, 0])
 
@@ -412,6 +424,9 @@ def main() -> None:
                     cerra_delta_scale=cerra_delta_scale,
                     metar_delta_scale=metar_delta_scale,
                     fv_sat_weight=args.fv_sat_weight,
+                    grad_crps_cerra_weight=args.grad_crps_cerra_weight,
+                    grad_crps_sat_weight=args.grad_crps_sat_weight,
+                    grad_crps_radar_weight=args.grad_crps_radar_weight,
                 )
 
             window_size = grad_accum if (step_i <= (n_batches // grad_accum) * grad_accum) else (n_batches % grad_accum)
@@ -452,9 +467,12 @@ def main() -> None:
             norm_profile=norm_profile,
             sat_loss_weight=args.sat_loss_weight,
             radar_loss_weight=args.radar_loss_weight,
+            grad_crps_cerra_weight=args.grad_crps_cerra_weight,
+            grad_crps_sat_weight=args.grad_crps_sat_weight,
+            grad_crps_radar_weight=args.grad_crps_radar_weight,
         )
         log.info(
-            "Ep %02d DONE (%.1fs) | VAL CRPS=%.4f (cerra=%.4f sat=%.4f rad=%.4f metar=%.4f) | "
+            "Ep %02d DONE (%.1fs) | VAL CRPS=%.4f (cerra=%.4f sat=%.4f rad=%.4f metar=%.4f | gc=%.3f gs=%.3f gr=%.3f) | "
             "ENS4: C57=%.3f/%.3f(SSR=%.2f) T2m=%.2f/%.2f°C METAR=%.2f°C IR11=%.2f°C Rad=%.2f/%.2fdBZ",
             epoch + 1,
             time.time() - t0_ep,
@@ -463,6 +481,9 @@ def main() -> None:
             val_metrics["crps_sat"],
             val_metrics["crps_radar"],
             val_metrics["crps_metar"],
+            val_metrics.get("gcrps_cerra", 0.0),
+            val_metrics.get("gcrps_sat", 0.0),
+            val_metrics.get("gcrps_radar", 0.0),
             val_metrics.get("val_c57_m1_rmse", float("nan")),
             val_metrics.get("val_c57_em_rmse", float("nan")),
             val_metrics.get("val_c57_ssr", float("nan")),
