@@ -114,33 +114,48 @@ Training from scratch with **Focal Log-Frequency Loss (`fv-loss`)** fixed satell
 
 ---
 
-## 4. Roadmap: RegionalFlash `v6` Preparation
+## 4. `v6` Experiment Post-Mortem: 1-Step FGN + Fair CRPS (`v6-fgn` — Did Not Work)
 
-Building on `v5.1`'s proven `180M` backbone and drawing from Google DeepMind's **WeatherNext 2 / Functional Generative Network (FGN)** ([`arXiv:2506.10772`](https://arxiv.org/abs/2506.10772)), the planned **`v6`** architecture targets **`~20×` faster inference, calibrated pan-European probabilistic ensembles, and 5-day+ medium-range skill**:
+On branch `v6-fgn`, we attempted to replace `v5.1`'s Rectified Flow ODE with a 1-step **Functional Generative Network (FGN)** trained with **Fair CRPS** (inspired by WeatherNext 2, `arXiv:2506.10772`) — including `v6.1-fgn` with pure global 32-d `AdaLN`, `GridConvRefiner`, and spatial-gradient Fair CRPS.
 
-### 4.1 Keep from `v5.1` (Proven Foundations)
-* **`RegionalFlashJiT3D` regional 2D/3D backbone** (no icosahedral mesh needed on the quasi-equal-area `5.5 km` CERRA LCC grid): `8-head floored AtmosphericPatchEmbed`, `3D Axial RoPE`, `RMSNorm`, `SwiGLU`, `QK-Norm`, `ConvGRUMetarHead`, `Norm v4` 3h-tendency scaling + METAR `[-10, 10]` clamp, `2D TOA Solar` (`3` ch), `ESA WorldCover` (`7` ch), and progressive `128² → 256² → 512²` + Stage 4 soft-joint (`s = 0.15`) training.
-* **Arbitrary-domain tiling readiness:** replace bounded `[-1, 1]` `(lat, lon)` static channels with periodic spherical `sin/cos(lat, lon)` features so tiled inference generalizes cleanly if the domain is ever expanded.
+* **Outcome:** **Did not work / did not match `v5.1`.** Moving away from iterative JiT x-prediction Rectified Flow degraded fine-scale convective structure, satellite realism, and autoregressive rollout stability compared to `v5.1` (`main`).
+* **Conclusion:** Keep `v5.1`'s proven **JiT x-prediction Rectified Flow + Heun ODE + modality-matched `fv-loss`** backbone on `main`, and build the next generation (**`v7`**) around the native **Local-Window Single-Pass `flex_attention`** and **Clean-Anchored DRFM AR** breakthroughs validated on `flashnet_v2` (`ai4vigil v2.1` & `v2.2`).
 
-### 4.2 Core Paradigm Shift: 1-Step Functional Generative Network (FGN) + Fair CRPS
-* **Single-pass probabilistic generation (`1 NFE` vs `21 NFEs`):**
-  * Replace iterative `t_flow` + noisy target `x_t` with a compact **32-d global latent noise vector `z ~ N(0, I_32)`** modulating every `AdaLN-Zero` block (shared across all tiles of an ensemble member for zero tile seams).
-  * Pair `z` with a **low-resolution tile-consistent 2D spatial noise field** (sampled once on the full `1069 × 1069` canvas and cropped per tile) so independent `5.5 km` convective cells and cirrus streaks can vary locally across Europe without moving in lockstep.
-  * **Impact:** `~20×` speedup (`~5s` per 48h full-Europe member → **16–32 member live probabilistic ensembles** on 1× GPU for `>35 dBZ` storm probabilities, wind-power uncertainty bands, and `T2m` quantiles) and **100% elimination of the `t = 1.0` synoptic-leakage cliff** (no noisy `x_t` input to cheat from).
-* **Unbiased Ensemble Fair CRPS Loss (`M = 2–4` noise draws/sample):**
-  * Optimize $\text{CRPS}_{\text{fair}} = \frac{1}{M}\sum_i |X_i - y| - \frac{1}{2M(M-1)}\sum_{i \neq j} |X_i - X_j|$ across CERRA, OPERA Radar, SatWeave, and METAR.
-  * As a strictly proper scoring rule, Fair CRPS forces sharp `45–55 dBZ` convective radar cores and crisp cloud fields while staying probabilistically calibrated — avoiding both MSE blur and `log1p` zero-inflated radar shrinkage.
-  * Optionally retain a light **Sat-only ortho-FFT spectral term** (if needed) to preserve `v5.1`'s cirrus filament texture.
-* **Exact Multi-Step Autoregressive (AR) CRPS Fine-Tuning:**
-  * Because each 3h step is a single differentiable forward pass, Stage 5 AR fine-tuning can directly backpropagate ensemble Fair CRPS across **4–8 rollout steps (`+12h → +24h`)** without ODE unrolling.
+---
 
-### 4.3 Two-Frame Historical Context `(t-3h, t) → t+3h`
-* Feed **two consecutive past states** (`t-3h` and `t`) into the 3D RoPE transformer (matching WeatherNext 2's 2-step conditioning) so the model directly observes cloud/radar optical-flow motion and surface pressure tendency (`dp/dt`), boosting `+3h → +12h` frontal timing and convective radar CSI.
+## 5. Roadmap: RegionalFlash `v7` (Local-Window Single-Pass `flex_attention` + Clean-Anchored DRFM AR)
 
-### 4.4 Global Lateral Boundary Conditions (LBCs) via WeatherNext 2
-* Keep the `1069 × 1069` (`5.5 km`) European tiled canvas (avoiding wasteful `5.5 km` tiling over the open North Atlantic) and add **coarse LBC conditioning** (a `32–64 px` relaxed boundary zone and/or coarse global guidance channels).
-* **Training:** simulate LBCs from coarsened CERRA borders + calibrated forecast-error noise augmentation across `2014–2022`.
-* **Live inference:** couple directly to open-weights **WeatherNext 2 (`weathernext-community/weathernext2`)** (or ICON-Global / IFS) 1-step global ensemble members — extending RegionalFlash from a `36–48h` standalone regional model to a **5-day+ `5.5 km` pan-European multimodal probabilistic downscaler**.
+Building directly on `v5.1` (`main`) and porting the architecture + training breakthroughs proven on **`flashnet_v2` (`ai4vigil v2.1` & `v2.2`)**, **`v7`** targets **zero-tiling full-Europe single-pass inference (`~35–40%` faster, zero seams/overlap blur)** and **dramatically stronger multi-step autoregressive convective/precipitation retention** without sacrificing `v5.1`'s Rectified Flow sharpness.
 
-### 4.5 Warm-Start / Distillation Shortcut
-* Rather than training `v6` completely cold, warm-start the FGN trunk from the converged **`v5.1` Stage 4 (`512²` joint)** EMA weights (swapping `t_emb` for the 32-d `z` projection + zero-init 2D spatial noise injection) to accelerate convergence.
+### 5.1 Keep from `v5.1` (Proven Foundations)
+* **`RegionalFlashJiT3D` `180M` backbone** on the quasi-equal-area `5.5 km` CERRA LCC grid: `8-head floored AtmosphericPatchEmbed`, `3D Axial RoPE`, `RMSNorm`, `SwiGLU`, `QK-Norm`, `ConvGRUMetarHead` (detached → soft-joint `0.15`), `Norm v4` 3h-tendency scaling + METAR `[-10, 10]` clamp, `2D TOA Solar` (`3` ch), `ESA WorldCover` (`7` ch).
+* **JiT x-Prediction Rectified Flow + Heun ODE:** `--time-sampler uniform` + `--pure-noise-t-prob 0.08`, pure pixel MSE (`v`-loss) on smooth CERRA & sparse OPERA Radar, and ortho-FFT `fv-loss` on broadband SatWeave only.
+
+### 5.2 Native Local-Window Full-Domain Single-Pass Inference (`flex_attention`)
+Eliminate overlapping multi-diffusion tile averaging (`sample_tiled_europe`) entirely:
+* **2D Spatial Macro-Block Layout + Analytic `BlockMask`:** Permute spatial tokens into `bh × bw` macro-blocks aligned to exact `128`-token `flex_attention` tiles, and construct `BlockMask.from_kv_blocks` analytically in `O((Q/128)(KV/128))` (~0.4s on CPU, ~20 MB — avoiding dense `N²` mask OOM).
+* **Train–Inference Match:** Train natively on `256²` / `512²` patches with the **exact same Chebyshev local self-attention radius** (e.g., `r_dec = 8` → `17×17` patches per layer, `~98–99%` attention sparsity, `>1,000 km` effective receptive field across 12 layers) used in full-Europe (`1069 × 1069`, padded to macro-block multiple) single-pass inference.
+* **Key Systems & Physics Details Validated in `flashnet_v2`:**
+  * Use integer grid/milli-degree indices inside `mask_mod` closures (required for `torch.compile(flex_attention)` without `SymFloat` errors).
+  * Use zero-copy block-grouped `AdaLN` (`~15%` VRAM savings) and **spatially varying per-macro-block solar `AdaLN`** for seamless east–west diurnal timing across Europe.
+  * Apply on-manifold off-coverage zeroing inside every ODE step to prevent off-radar noise bleed into satellite/atmospheric channels.
+* **Proven Payoff (`flashnet_v2` v2.1):** **37% faster** full-Europe 6h rollout (`8m 20s` vs `13m 07s` tiled on `1792 × 2560`, `25.3 GB` VRAM), zero tile seams, zero overlap blur, and lower validation loss (`0.2788` vs `0.2800`).
+
+### 5.3 Stage 5 Autoregressive Fine-Tuning: Clean-Anchored DRFM (`diff_flow`)
+Fix multi-step precipitation/storm dissipation and rollout drift while preserving single-step sharpness:
+* **Differentiable Rollout Flow Matching (`diff_flow`):**
+  * Unroll `K = 3–4` consecutive 3h steps (`+9h → +12h`) in a single differentiable forward pass using gradient checkpointing (`torch.utils.checkpoint(..., use_reentrant=False)`).
+  * Sample intermediate steps `0..K-2` in the high-noise regime `t_s ~ U(0.5, 1.0)` (keeping 1-step `x_0` predictions sharp without ground-truth leakage) and feed predictions forward via on-manifold `project_ar_feedback`; sample the final step `K - 1` across the full flow-time regime `t ∈ (0.005, 1.0]` (`8%` at `t = 1.0`).
+  * Gradients backpropagate directly through AR transitions (~3× faster per epoch than ODE-unrolled `flow_rollout`, with zero coarse-Euler discretization mismatch).
+* **Critical Recipe Ingredients Proven in `flashnet_v2` v2.2:**
+  1. **50% Clean-Context Full-`t` Anchor (`--clean-anchor-weight 0.5`):** Mix a step-0 clean-context Rectified Flow loss across the full `t ∈ (0.005, 1.0]` range (`50%` clean / `50%` DRFM AR). Without this anchor, small `t < 0.5` (which carries `10×` `w_t` weight) trains exclusively on predicted contexts and degrades single-step accuracy.
+  2. **Explicit Checkpoint Arguments (No Loop Closures!):** Pass every per-step tensor (`t_s`, masks, solar, coords) explicitly into `checkpoint(...)` — never capture loop variables in a Python closure, or backward recomputation will silently corrupt steps `0..K-2` with step `K-1`'s `t` and solar/masks. Enforce `use_checkpoint=True` vs `False` gradient equivalence in unit tests.
+  3. **Gentle Continuation Schedule:** Warm-start from converged Stage 4 EMA weights with gentle cosine LR (`1e-5 → 2e-6 → 3e-7`), slow EMA (`0.9985 → 0.999`), and `fv_lambda` continuation (`0.25 → 0.12`).
+* **Verified Benchmark Proof (`flashnet_v2` / `ai4vigil v2.2`, 65 cumulative DRFM epochs on unseen 2026-08-16 6h pan-European severe storm):**
+  * **99.2% precipitation volume conservation at `+6h`** after 18 AR steps (`2.35 / 2.37 dBZ` vs `1.21 / 2.37` pre-AR `v2.1`).
+  * **`+6h` Radar `CSI20` `+32%`** (`0.117 → 0.154`), **`+6h CSI35` `10×`** (`0.003 → 0.030`), and **`+3h` Lightning `LI_F1` `+95%`** (`0.055 → 0.107`, staying alive at `+6h` `0.034` vs `0.000`).
+  * Recovered 100% of single-step `+20m` (`0.659`) and `+40m` (`0.521`) radar `CSI20` while outperforming production `ai4vigil v1` at `+3h` by `+35% CSI10`, `+20% CSI20`, `+42% CSI35`, and `2.04×` precipitation volume.
+
+### 5.4 Medium-Range Extensions Carried Into `v7`
+* **Two-Frame Historical Context `(t-3h, t) → t+3h`:** Feed two consecutive past states into the 3D RoPE transformer so the model directly observes optical-flow motion and surface pressure tendency (`dp/dt`).
+* **Global Lateral Boundary Conditions (LBCs):** Add coarse global boundary/guidance conditioning (from open-weights IFS / AIFS / WeatherNext 2) to extend pan-European `5.5 km` skill from `36–48h` to **5+ days**, and replace bounded `[-1, 1]` `(lat, lon)` static channels with periodic `sin/cos(lat, lon)` features.
