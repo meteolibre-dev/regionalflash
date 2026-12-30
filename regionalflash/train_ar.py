@@ -987,6 +987,7 @@ def main() -> None:
     p.add_argument("--prefetch-factor", type=int, default=1)
     p.add_argument("--add-solar-2d", action="store_true")
     p.add_argument("--compile", action="store_true")
+    p.add_argument("--resume", type=Path, default=None, help="Resume interrupted AR run from last.pt")
     args = p.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -1105,6 +1106,19 @@ def main() -> None:
         backend=args.optim_backend,
     )
 
+    start_epoch = 0
+    global_step = 0
+    best_ar_score = float("inf")
+    if args.resume and args.resume.exists():
+        r_ckpt = torch.load(args.resume, map_location=device, weights_only=False)
+        model.load_state_dict(r_ckpt["model"])
+        ema_model.load_state_dict(r_ckpt["ema"])
+        opt.load_state_dict(r_ckpt["opt"])
+        start_epoch = int(r_ckpt["epoch"]) + 1
+        global_step = int(r_ckpt["global_step"])
+        best_ar_score = float(r_ckpt.get("best_val", float("inf")))
+        log.info("Resumed AR run from %s (epoch=%d, step=%d, best=%.4f)", args.resume, start_epoch, global_step, best_ar_score)
+
     if use_local:
         train_model: torch.nn.Module = LocalDomainRegionalFlash(
             model, window_radius=window_radius, backend=args.local_backend, compile_flex=args.compile
@@ -1145,8 +1159,6 @@ def main() -> None:
     total_steps = args.epochs * opt_steps_per_epoch
     min_lr_ratio = float(args.min_lr) / max(float(args.lr), 1e-12)
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    global_step = 0
-    best_ar_score = float("inf")
 
     def _log_ar_val(prefix: str, m: dict[str, float]) -> None:
         leads = [3 * (s + 1) for s in range(args.max_steps)]
@@ -1157,14 +1169,15 @@ def main() -> None:
         rad_s = f"Rad@{h_last}h={m.get(f'rad_pr_{h_last}h', float('nan')):.2f}/{m.get(f'rad_gt_{h_last}h', float('nan')):.2f}dBZ"
         log.info("%s | CERRA T2m: %s | METAR: %s | IR11: %s | %s", prefix, t2m_s, met_s, ir_s, rad_s)
 
-    base_val = evaluate_ar(
-        eval_model, val_loader, device, args.max_steps, t2m_std,
-        ar_mode=args.ar_mode, cerra_delta_scale=cerra_delta_scale,
-        metar_delta_scale=metar_delta_scale, norm_profile=norm_profile,
-    )
-    _log_ar_val("BASELINE (Ep 00) AR VAL", base_val)
+    if start_epoch == 0:
+        base_val = evaluate_ar(
+            eval_model, val_loader, device, args.max_steps, t2m_std,
+            ar_mode=args.ar_mode, cerra_delta_scale=cerra_delta_scale,
+            metar_delta_scale=metar_delta_scale, norm_profile=norm_profile,
+        )
+        _log_ar_val("BASELINE (Ep 00) AR VAL", base_val)
 
-    for epoch in range(args.epochs):
+    for epoch in range(start_epoch, args.epochs):
         train_model.train()
         t0_ep = time.time()
         running: dict[str, float] = {}
