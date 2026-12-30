@@ -43,17 +43,17 @@ _POLAR_EXPRESS_COEFFS: tuple[tuple[float, float, float], ...] = (
 
 
 def _polar_express_ortho(G: torch.Tensor, eps: float = 1e-7) -> torch.Tensor:
-    """5-step Polar Express orthogonalization of a 2D matrix (returns float32 tensor)."""
-    assert G.ndim == 2
+    """5-step Polar Express orthogonalization of a 2D `(R, C)` or batched 3D `(K, R, C)` matrix."""
+    assert G.ndim in (2, 3), f"Expected 2D or 3D tensor, got shape {tuple(G.shape)}"
     orig_dtype = G.dtype
     work_dtype = torch.bfloat16 if G.is_cuda else torch.float32
     X = G.to(dtype=work_dtype)
-    transposed = X.shape[0] > X.shape[1]
+    transposed = X.shape[-2] > X.shape[-1]
     if transposed:
         X = X.mT
 
-    # Normalize Frobenius norm with 1.01 safety factor so top singular value <= 1/1.01
-    norm = X.float().norm().clamp(min=eps).to(dtype=work_dtype)
+    # Per-matrix Frobenius norm with 1.01 safety factor so top singular value <= 1/1.01
+    norm = X.float().norm(dim=(-2, -1), keepdim=True).clamp(min=eps).to(dtype=work_dtype)
     X = X / (norm * 1.01 + eps)
 
     safety = 1.01
@@ -191,15 +191,26 @@ class NorMuonAdamW(Optimizer):
 
                     # Orthogonalize each logical sub-matrix independently when split_sizes is provided
                     if split_sizes is not None:
-                        chunks_in = torch.split(u_in, split_sizes, dim=0)
-                        chunks_out = []
-                        for ch in chunks_in:
-                            o = _polar_express_ortho(ch)
-                            scale = self._spectral_lr_factor(ch.shape[0], ch.shape[1], adjust_lr)
+                        if len(set(split_sizes)) == 1:
+                            # Fast batched path for uniform splits (e.g. QKV (64,)*48, w12 (H,H), adaln (D,)*6)
+                            n_splits = len(split_sizes)
+                            r_sub = split_sizes[0]
+                            u_batched = u_in.view(n_splits, r_sub, p.shape[1])
+                            o_batched = _polar_express_ortho(u_batched)
+                            scale = self._spectral_lr_factor(r_sub, p.shape[1], adjust_lr)
                             if scale != 1.0:
-                                o = o * scale
-                            chunks_out.append(o)
-                        u = torch.cat(chunks_out, dim=0)
+                                o_batched = o_batched * scale
+                            u = o_batched.reshape(p.shape[0], p.shape[1])
+                        else:
+                            chunks_in = torch.split(u_in, split_sizes, dim=0)
+                            chunks_out = []
+                            for ch in chunks_in:
+                                o = _polar_express_ortho(ch)
+                                scale = self._spectral_lr_factor(ch.shape[0], ch.shape[1], adjust_lr)
+                                if scale != 1.0:
+                                    o = o * scale
+                                chunks_out.append(o)
+                            u = torch.cat(chunks_out, dim=0)
                     else:
                         u = _polar_express_ortho(u_in)
                         scale = self._spectral_lr_factor(p.shape[0], p.shape[1], adjust_lr)

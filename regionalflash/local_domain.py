@@ -56,6 +56,26 @@ except Exception:  # pragma: no cover
     flex_attention = None  # type: ignore[assignment]
     _HAS_FLEX_ATTENTION = False
 
+_COMPILED_FLEX_ATTN: Callable | None = None
+
+
+def _get_compiled_flex_attention() -> Callable:
+    """Return a process-wide compiled `flex_attention` singleton (avoids redundant recompilation)."""
+    global _COMPILED_FLEX_ATTN
+    if _COMPILED_FLEX_ATTN is None:
+        assert flex_attention is not None
+        try:
+            import torch._dynamo as _dynamo
+            _dynamo.config.cache_size_limit = max(int(_dynamo.config.cache_size_limit), 64)
+            if hasattr(_dynamo.config, "accumulated_cache_size_limit"):
+                _dynamo.config.accumulated_cache_size_limit = max(
+                    int(_dynamo.config.accumulated_cache_size_limit), 256
+                )
+        except Exception:
+            pass
+        _COMPILED_FLEX_ATTN = torch.compile(flex_attention, dynamic=False)
+    return _COMPILED_FLEX_ATTN
+
 
 # ==============================================================================
 # 1. 2D Spatial Macro-Block Token Layout (Aligned to 128-Token BlockMask Tiles)
@@ -323,19 +343,7 @@ class LocalDomainRegionalFlash(nn.Module):
         self._mask_cache: dict[tuple, CachedLocalMask] = {}
 
         if _HAS_FLEX_ATTENTION:
-            if compile_flex:
-                try:
-                    import torch._dynamo as _dynamo
-                    _dynamo.config.cache_size_limit = max(int(_dynamo.config.cache_size_limit), 64)
-                    if hasattr(_dynamo.config, "accumulated_cache_size_limit"):
-                        _dynamo.config.accumulated_cache_size_limit = max(
-                            int(_dynamo.config.accumulated_cache_size_limit), 256
-                        )
-                except Exception:
-                    pass
-                self._flex_fn = torch.compile(flex_attention, dynamic=False)
-            else:
-                self._flex_fn = flex_attention
+            self._flex_fn = _get_compiled_flex_attention() if compile_flex else flex_attention
         else:
             self._flex_fn = None
 
