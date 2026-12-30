@@ -30,8 +30,17 @@ from regionalflash.dataset import (
     get_norm_profile,
     load_cerra_delta_scale,
 )
-from regionalflash.flow import default_tile_stride, project_ar_feedback, sample_tiled_europe
-from regionalflash.model import RegionalFlashJiT3D, infer_air_attn_heads, infer_metar_head_type, infer_solar_2d_channels
+from regionalflash.flow import compute_past_tendency, default_tile_stride, project_ar_feedback, sample_tiled_europe
+from regionalflash.local_domain import LocalDomainRegionalFlash, sample_full_europe_local
+from regionalflash.model import (
+    RegionalFlashJiT3D,
+    infer_air_attn_heads,
+    infer_fused_swiglu,
+    infer_metar_head_type,
+    infer_past_tendency_channels,
+    infer_solar_2d_channels,
+    infer_use_q_gain,
+)
 
 log = logging.getLogger(__name__)
 
@@ -173,6 +182,8 @@ def main() -> None:
     p.add_argument("--no-patch-dither", action="store_true", help="Disable mod-8 tile dithering (legacy fixed tile grid)")
     p.add_argument("--final-step-shifts", type=int, choices=[1, 2, 4], default=2, help="Half-patch shift passes averaged on final ODE step")
     p.add_argument("--tile-batch-size", type=int, default=16)
+    p.add_argument("--local-single-pass", action=argparse.BooleanOptionalAction, default=None, help="Use zero-tiling single-pass flex_attention (auto for v7 local ckpts)")
+    p.add_argument("--window-radius", type=int, default=-1, help="Local self-attention window radius (-1 = inherit from ckpt)")
     p.add_argument("--deterministic", action="store_true", help="1-step STRATA deterministic mode (t=1.0, xt=0)")
     p.add_argument("--no-plot", action="store_true", help="Skip saving matplotlib figures")
     p.add_argument("--tag", type=str, default="", help="Optional filename suffix tag for outputs")
@@ -182,11 +193,19 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     ckpt = torch.load(args.ckpt, map_location=device, weights_only=False)
     c_args = ckpt.get("args", {})
+    v7_meta = ckpt.get("v7_local") or {}
     ema_sd = ckpt["ema"]
     lc_w = ema_sd.get("landcover_embed.soft_emb.0.weight")
     c_landcover = int(lc_w.shape[1]) if lc_w is not None else 0
     c_solar_2d = infer_solar_2d_channels(ema_sd)
+    c_past_tendency = infer_past_tendency_channels(ema_sd)
     air_attn_heads = infer_air_attn_heads(ema_sd)
+    use_q_gain = infer_use_q_gain(ema_sd)
+    fused_swiglu = infer_fused_swiglu(ema_sd)
+    use_xsa = bool(c_args.get("xsa", False))
+    fp32_head = bool(c_args.get("fp32_head", True))
+    use_local = bool(v7_meta.get("local_window", False)) if args.local_single_pass is None else bool(args.local_single_pass)
+    window_radius = args.window_radius if args.window_radius > 0 else int(v7_meta.get("window_radius", c_args.get("window_radius", 8)))
     norm_version = str(c_args.get("norm_version", "v3"))
     norm_profile = get_norm_profile(norm_version)
     tile_size = int(c_args.get("img_size", config.PATCH_SIZE))
@@ -203,10 +222,19 @@ def main() -> None:
         metar_head_layers=c_args.get("metar_head_layers", 2),
         c_landcover=c_landcover,
         c_solar_2d=c_solar_2d,
+        c_past_tendency=c_past_tendency,
         air_attn_heads=air_attn_heads,
+        use_xsa=use_xsa,
+        use_q_gain=use_q_gain,
+        fused_swiglu=fused_swiglu,
+        fp32_head=fp32_head,
     ).to(device)
     model.load_state_dict(ema_sd)
     model.eval()
+    local_wrap = (
+        LocalDomainRegionalFlash(model, window_radius=window_radius, backend="auto", compile_flex=(device.type == "cuda")).eval()
+        if use_local else None
+    )
     cerra_delta_scale = (
         torch.from_numpy(load_cerra_delta_scale(args.data_dir)).to(device)
         if norm_profile.tendency_norm else None
@@ -216,9 +244,10 @@ def main() -> None:
         if norm_profile.tendency_norm else None
     )
     log.info(
-        "Loaded EMA checkpoint %s (epoch=%s, best_val=%.4f, tile=%d, stride=%d, landcover=%d, solar_2d=%d, norm=%s)",
-        args.ckpt, ckpt.get("epoch"), ckpt.get("best_val", float("nan")),
-        tile_size, stride, c_landcover, c_solar_2d, norm_profile.version,
+        "Loaded EMA checkpoint %s (epoch=%s, best_val=%.4f, local_single_pass=%s(r=%d), tile=%d, stride=%d, "
+        "xsa=%s, q_gain=%s, fused_swiglu=%s, past_tend=%d, landcover=%d, solar_2d=%d, norm=%s)",
+        args.ckpt, ckpt.get("epoch"), ckpt.get("best_val", float("nan")), use_local, window_radius,
+        tile_size, stride, use_xsa, use_q_gain, fused_swiglu, c_past_tendency, c_landcover, c_solar_2d, norm_profile.version,
     )
 
     ds = RegionalFlashMultimodalDataset(args.data_dir, split=args.split, random_crop=False, norm_version=norm_version)
@@ -265,6 +294,19 @@ def main() -> None:
         gt_r_masks.append(rm)
         gt_m_masks.append(mm)
 
+    init_past_tend_t: torch.Tensor | None = None
+    if c_past_tendency > 0 and args.start_idx > 0:
+        g_prev, _, sm_prev, rm_prev, _ = _read_region_frame(ds, args.start_idx - 1, y0, x0, S, S)
+        init_past_tend_t = compute_past_tendency(
+            torch.from_numpy(gt_grids[0]).to(device),
+            torch.from_numpy(g_prev).to(device),
+            torch.from_numpy(gt_s_masks[0]).to(device),
+            torch.from_numpy(sm_prev).to(device),
+            torch.from_numpy(gt_r_masks[0]).to(device),
+            torch.from_numpy(rm_prev).to(device),
+            cerra_delta_scale=cerra_delta_scale,
+        )
+
     t0_str = str(ts_df.loc[args.start_idx, "timestamp_utc"])
     log.info(
         "Initial condition t0=%d (%s), rolling out %d steps (%dh) with %d member(s)...",
@@ -279,6 +321,7 @@ def main() -> None:
         cur_g = torch.from_numpy(gt_grids[0]).to(device)
         cur_m = torch.from_numpy(gt_metars[0]).to(device)
         cur_mm = torch.from_numpy(gt_m_masks[0]).to(device)
+        cur_pt = init_past_tend_t
         for step in range(args.lead_steps):
             t_cur = args.start_idx + step
             sm_t = torch.from_numpy(gt_s_masks[step]).to(device)
@@ -288,37 +331,67 @@ def main() -> None:
             tf = torch.from_numpy(ds.time_feats[t_cur]).to(device)
 
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
-                pred_g, pred_m = sample_tiled_europe(
-                    model,
-                    cur_g,
-                    cur_m,
-                    sm_t,
-                    rm_t,
-                    cur_mm,
-                    static_sub,
-                    tf,
-                    lat_sub,
-                    lon_sub,
-                    ctx_unix_s=float(ds.ctx_unix_s[t_cur]),
-                    tgt_unix_s=float(ds.tgt_unix_s[t_cur]),
-                    noon_unix_s=float(ds.noon_unix_s[t_cur]),
-                    patch_size=tile_size,
-                    stride=stride,
-                    n_steps=args.ode_steps,
-                    tile_batch_size=args.tile_batch_size,
-                    use_residual=True,
-                    seed=1000 + mem * 100 + step,
-                    landcover_full=landcover_sub,
-                    sat_mask_tgt_full=sm_next,
-                    radar_mask_tgt_full=rm_next,
-                    deterministic=args.deterministic,
-                    solver=args.solver,
-                    t_power=args.t_power,
-                    patch_dither=(not args.no_patch_dither),
-                    final_step_shifts=args.final_step_shifts,
-                    cerra_delta_scale=cerra_delta_scale,
-                    metar_delta_scale=metar_delta_scale,
-                )
+                if local_wrap is not None:
+                    pred_g, pred_m = sample_full_europe_local(
+                        local_wrap,
+                        cur_g,
+                        cur_m,
+                        sm_t,
+                        rm_t,
+                        cur_mm,
+                        static_sub,
+                        tf,
+                        lat_sub,
+                        lon_sub,
+                        ctx_unix_s=float(ds.ctx_unix_s[t_cur]),
+                        tgt_unix_s=float(ds.tgt_unix_s[t_cur]),
+                        noon_unix_s=float(ds.noon_unix_s[t_cur]),
+                        n_steps=args.ode_steps,
+                        solver=args.solver,
+                        t_power=args.t_power,
+                        use_residual=True,
+                        seed=1000 + mem * 100 + step,
+                        landcover_full=landcover_sub,
+                        past_tendency_full=cur_pt,
+                        sat_mask_tgt_full=sm_next,
+                        radar_mask_tgt_full=rm_next,
+                        deterministic=args.deterministic,
+                        cerra_delta_scale=cerra_delta_scale,
+                        metar_delta_scale=metar_delta_scale,
+                    )
+                else:
+                    pred_g, pred_m = sample_tiled_europe(
+                        model,
+                        cur_g,
+                        cur_m,
+                        sm_t,
+                        rm_t,
+                        cur_mm,
+                        static_sub,
+                        tf,
+                        lat_sub,
+                        lon_sub,
+                        ctx_unix_s=float(ds.ctx_unix_s[t_cur]),
+                        tgt_unix_s=float(ds.tgt_unix_s[t_cur]),
+                        noon_unix_s=float(ds.noon_unix_s[t_cur]),
+                        patch_size=tile_size,
+                        stride=stride,
+                        n_steps=args.ode_steps,
+                        tile_batch_size=args.tile_batch_size,
+                        use_residual=True,
+                        seed=1000 + mem * 100 + step,
+                        landcover_full=landcover_sub,
+                        past_tendency_full=cur_pt,
+                        sat_mask_tgt_full=sm_next,
+                        radar_mask_tgt_full=rm_next,
+                        deterministic=args.deterministic,
+                        solver=args.solver,
+                        t_power=args.t_power,
+                        patch_dither=(not args.no_patch_dither),
+                        final_step_shifts=args.final_step_shifts,
+                        cerra_delta_scale=cerra_delta_scale,
+                        metar_delta_scale=metar_delta_scale,
+                    )
             pred_g_f = pred_g.float()
             pred_m_f = pred_m.float()
             ens_grids[mem, step] = pred_g_f.cpu().numpy()
@@ -326,9 +399,12 @@ def main() -> None:
             # On-manifold AR feedback (ported from FlashEdges):
             # clamp CERRA/Sat/Radar/METAR, zero off-coverage sat & radar, and
             # re-sparsify METAR back to station pixels so steps 2+ stay on-manifold.
+            prev_g = cur_g
             cur_g, cur_m = project_ar_feedback(
                 pred_g_f, pred_m_f, sm_next, rm_next, cur_mm, norm_profile=norm_profile,
             )
+            if c_past_tendency > 0:
+                cur_pt = compute_past_tendency(cur_g, prev_g, sm_next, sm_t, rm_next, rm_t, cerra_delta_scale)
             log.info("  member %d/%d | step %d/%d (+%02dh) done", mem + 1, args.n_members, step + 1, args.lead_steps, 3 * (step + 1))
 
     if device.type == "cuda":

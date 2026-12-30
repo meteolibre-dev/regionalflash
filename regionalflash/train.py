@@ -32,8 +32,10 @@ from .dataset import (
     load_cerra_delta_scale,
     seed_worker,
 )
-from .flow import sample_next_step, trainer_step
+from .flow import C_GRID, sample_next_step, trainer_step
+from .local_domain import LocalDomainRegionalFlash
 from .model import RegionalFlashJiT3D
+from .optim import build_optimizer, lr_multiplier, set_lr_multiplier
 from .solar import N_SOLAR_2D_CHANNELS
 
 log = logging.getLogger("regionalflash.train")
@@ -68,21 +70,40 @@ def download_from_hf(
 
 
 def build_cerra_channel_weights(
-    data_dir: Path,
+    data_dir: Path | None,
     device: torch.device,
     tendency_norm: bool = False,
     t2m_weight: float = 1.0,
+    weight_mode: str = "uniform",
+    upper_wind_weight: float = 2.0,
 ) -> torch.Tensor:
     """Per-channel CERRA loss weights (mean = 1).
 
-    When `tendency_norm=True` (v4/v5), every CERRA residual target `x0` is already divided by
-    `delta_std_3h / std` to exact unit variance, so uniform `1.0` weights balance all 57 channels
-    without clamping distortion. Optional `t2m_weight > 1.0` (e.g. 3.0) upweights surface `t2m`
-    (from 1.75% to ~5.1% of CERRA loss) and re-normalizes to mean 1.0.
+    Modes:
+      - `"uniform"` (v4/v5.1): every CERRA residual target `x0` is already divided by
+        `delta_std_3h / std` to unit variance, so uniform `1.0` weights balance all 57 channels.
+      - `"miniwx"` (v7, adapted from NVlabs/miniwx +0.39 record): weights upper-air pressure levels
+        by `max((p / 1000)^0.5, 0.2)` (mean-normalized over levels) and boosts upper-air `u`/`v`
+        winds by `upper_wind_weight` (`2.0x`), placing ~91% of CERRA weight on upper-air dynamics
+        and ~9% on surface variables while re-normalizing total mean to `1.0`.
+    Optional `t2m_weight > 1.0` (e.g. 2.5) gently upweights surface `t2m` before final normalization.
     """
     if tendency_norm:
-        w_t = torch.ones(config.N_DYN_CHANNELS, dtype=torch.float32, device=device)
+        w = np.ones(config.N_DYN_CHANNELS, dtype=np.float64)
+        if str(weight_mode).lower() == "miniwx":
+            lvls = config.PRESSURE_LEVELS_HPA
+            lvl_raw = np.array([max((float(p) / 1000.0) ** 0.5, 0.2) for p in lvls], dtype=np.float64)
+            lvl_w = lvl_raw / float(lvl_raw.mean())
+            n_lvls = len(lvls)
+            for vi, (_, short) in enumerate(config.CERRA_PL_VARS):
+                wind_mult = float(upper_wind_weight) if short in ("u", "v") else 1.0
+                w[vi * n_lvls : (vi + 1) * n_lvls] = lvl_w * wind_mult
+        elif str(weight_mode).lower() != "uniform":
+            raise ValueError(f"Unknown cerra weight_mode '{weight_mode}'. Expected 'uniform' or 'miniwx'.")
+        w = w / float(np.mean(w))
+        w_t = torch.tensor(w, dtype=torch.float32, device=device)
     else:
+        assert data_dir is not None
         stats = json.loads((data_dir / "norm_stats.json").read_text())
         std = np.asarray(stats["std"], dtype=np.float64)
         dstd = np.asarray(stats["delta_std_3h"], dtype=np.float64)
@@ -204,6 +225,7 @@ def evaluate(
                     seed=100 + bi,
                     landcover=(batch["landcover"].to(device) if "landcover" in batch else None),
                     solar_2d=(batch["solar_2d"].to(device) if "solar_2d" in batch else None),
+                    past_tendency=(batch["past_tendency"].to(device) if "past_tendency" in batch else None),
                     cerra_delta_scale=cerra_delta_scale,
                     metar_delta_scale=metar_delta_scale,
                 )
@@ -300,9 +322,20 @@ def main() -> None:
     p.add_argument(
         "--air-attn-heads",
         type=int,
-        default=1,
+        default=8,
         help="Vertical attention pooling heads over L=10 pressure levels (1=legacy softmax, 8=multi-head + 0.25/L floor)",
     )
+    # v7 architecture upgrades (miniwx + flashnet_v2)
+    p.add_argument("--local-window", action=argparse.BooleanOptionalAction, default=True, help="Enable native local-window flex_attention (v7)")
+    p.add_argument("--window-radius", type=int, default=8, help="Chebyshev local self-attention patch radius (8 -> 17x17 patches = 748 km/layer)")
+    p.add_argument("--local-backend", choices=["auto", "flex", "sdpa_mask"], default="auto")
+    p.add_argument("--xsa", action=argparse.BooleanOptionalAction, default=True, help="Enable XSA self-value projection removal in attention (arXiv:2603.09078)")
+    p.add_argument("--q-gain", action=argparse.BooleanOptionalAction, default=True, help="Enable learnable per-head q_gain initialized to 1.5")
+    p.add_argument("--fused-swiglu", action=argparse.BooleanOptionalAction, default=True, help="Use fused SwiGLU w12 projection (faster GEMM + clean NorMuon split)")
+    p.add_argument("--fp32-head", action=argparse.BooleanOptionalAction, default=True, help="Compute final grid/METAR output linear projections in FP32")
+    p.add_argument("--past-tendency", action=argparse.BooleanOptionalAction, default=True, help="Feed zero-initialized past 3h tendency (x_t - x_{t-3h})/delta_std")
+    p.add_argument("--past-tendency-drop-prob", type=float, default=0.05, help="Batch-level dropout on past_tendency during training for cold-start robustness")
+    p.add_argument("--init-style", choices=["orthogonal", "trunc_normal"], default="orthogonal", help="DiT trunk weight init (orthogonal for v7 NorMuon)")
     p.add_argument(
         "--norm-version",
         choices=["v4", "v3"],
@@ -310,18 +343,35 @@ def main() -> None:
         help="Normalization profile: 'v4' (delta_std_3h tendency norm + empirical Sat/Radar/METAR) or legacy 'v3'",
     )
 
-    # Training recipe
+    # Training recipe (v7 defaults: NorMuon + WSD 1-sqrt + miniwx CERRA weights)
     p.add_argument("--epochs", type=int, default=30)
     p.add_argument("--batch-size", type=int, default=32)
     p.add_argument("--grad-accum", type=int, default=1, help="Gradient accumulation micro-steps per optimizer step")
     p.add_argument("--train-samples-per-epoch", type=int, default=16384)
     p.add_argument("--val-samples", type=int, default=1024)
-    p.add_argument("--lr", type=float, default=2e-4)
-    p.add_argument("--min-lr", type=float, default=1e-5)
+    p.add_argument("--optimizer", choices=["normuon", "adamw"], default="normuon")
+    p.add_argument("--optim-backend", choices=["auto", "dion", "torch"], default="auto")
+    p.add_argument("--lr", type=float, default=3e-4, help="AdamW base learning rate")
+    p.add_argument("--min-lr", type=float, default=1e-5, help="Final AdamW learning rate at end of cooldown")
+    p.add_argument("--muon-lr", type=float, default=5e-3, help="NorMuon base learning rate for 2D trunk weights")
+    p.add_argument("--muon-wd", type=float, default=0.10, help="NorMuon weight decay")
+    p.add_argument("--muon-beta2", type=float, default=0.95, help="NorMuon second-moment variance reduction decay")
+    p.add_argument("--muon-momentum", type=float, default=0.95, help="NorMuon Nesterov momentum")
+    p.add_argument("--cautious-wd", action=argparse.BooleanOptionalAction, default=True, help="Enable cautious weight decay for NorMuon")
+    p.add_argument("--lr-schedule", choices=["wsd", "cosine"], default="wsd", help="LR schedule: 'wsd' (1-sqrt cooldown) or 'cosine'")
+    p.add_argument("--lr-decay-frac", type=float, default=0.4, help="Fraction of steps in 1-sqrt cooldown for WSD schedule (0.0 = stable plateau only)")
     p.add_argument("--warmup-steps", type=int, default=500)
-    p.add_argument("--weight-decay", type=float, default=1e-2)
+    p.add_argument("--weight-decay", type=float, default=0.0, help="AdamW weight decay (0.0 default with NorMuon; e.g. 1e-2 with --optimizer adamw)")
     p.add_argument("--ema-decay", type=float, default=0.999)
     p.add_argument("--metar-drop-frac", type=float, default=0.15)
+    p.add_argument("--ctx-noise-std", type=float, default=0.0, help="Optional tendency-scaled CERRA context noise std (miniwx mixpert regularizer)")
+    p.add_argument(
+        "--cerra-weight-mode",
+        choices=["miniwx", "uniform"],
+        default="miniwx",
+        help="CERRA channel weighting: 'miniwx' (sqrt(p/1000) + 2x upper winds) or 'uniform'",
+    )
+    p.add_argument("--upper-wind-weight", type=float, default=2.0, help="Multiplier on upper-air u/v winds in miniwx CERRA weighting")
     p.add_argument(
         "--sat-loss-weight",
         type=float,
@@ -380,6 +430,7 @@ def main() -> None:
         samples_per_epoch=args.train_samples_per_epoch,
         shard_reuse=args.shard_reuse,
         norm_version=args.norm_version,
+        include_past_tendency=args.past_tendency,
     )
     val_ds = RegionalFlashMultimodalDataset(
         args.data_dir,
@@ -389,6 +440,7 @@ def main() -> None:
         samples_per_epoch=args.val_samples,
         seed=123,
         norm_version=args.norm_version,
+        include_past_tendency=args.past_tendency,
     )
     log.info(
         "Loaded RegionalFlash dataset (norm=%s, tendency_norm=%s): %d train anchors, %d val anchors",
@@ -422,6 +474,7 @@ def main() -> None:
 
     c_landcover = int(train_ds.landcover.shape[0]) if train_ds.landcover is not None else 0
     c_solar_2d = 0 if args.no_solar_2d else N_SOLAR_2D_CHANNELS
+    c_past_tendency = C_GRID if args.past_tendency else 0
     model = RegionalFlashJiT3D(
         img_size=(args.img_size, args.img_size),
         patch_size=(1, args.patch_xy, args.patch_xy),
@@ -434,21 +487,42 @@ def main() -> None:
         metar_trunk_grad_scale=args.metar_trunk_grad_scale,
         c_landcover=c_landcover,
         c_solar_2d=c_solar_2d,
+        c_past_tendency=c_past_tendency,
         air_attn_heads=args.air_attn_heads,
+        use_xsa=args.xsa,
+        use_q_gain=args.q_gain,
+        fused_swiglu=args.fused_swiglu,
+        fp32_head=args.fp32_head,
+        init_style=args.init_style,
     ).to(device)
 
     n_params = sum(p.numel() for p in model.parameters()) / 1e6
     log.info(
-        "RegionalFlashJiT3D: %.2fM params (img=%d, dim=%d, depth=%d, heads=%d, air_heads=%d, patch=(1,%d,%d), landcover=%d, solar_2d=%d, metar_head=%s/%dL, metar_trunk_grad_scale=%.3f)",
-        n_params, args.img_size, args.embed_dim, args.depth, args.num_heads, args.air_attn_heads, args.patch_xy, args.patch_xy, c_landcover, c_solar_2d,
-        args.metar_head_type, args.metar_head_layers, model.metar_trunk_grad_scale,
+        "RegionalFlashJiT3D v7: %.2fM params (img=%d, dim=%d, depth=%d, heads=%d, air_heads=%d, patch=(1,%d,%d), "
+        "local_win=%s(r=%d), xsa=%s, q_gain=%s, fused_swiglu=%s, past_tend=%d, landcover=%d, solar_2d=%d, "
+        "metar_head=%s/%dL, metar_trunk_grad_scale=%.3f, init=%s)",
+        n_params, args.img_size, args.embed_dim, args.depth, args.num_heads, args.air_attn_heads, args.patch_xy, args.patch_xy,
+        args.local_window, args.window_radius, args.xsa, args.q_gain, args.fused_swiglu, c_past_tendency, c_landcover, c_solar_2d,
+        args.metar_head_type, args.metar_head_layers, model.metar_trunk_grad_scale, args.init_style,
     )
 
     ema_model = copy.deepcopy(model).eval()
     for p_ema in ema_model.parameters():
         p_ema.requires_grad_(False)
 
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay, betas=(0.9, 0.95))
+    opt = build_optimizer(
+        model,
+        optimizer_type=args.optimizer,
+        adam_lr=args.lr,
+        adam_wd=args.weight_decay,
+        adam_betas=(0.9, 0.95),
+        muon_lr=args.muon_lr,
+        muon_wd=args.muon_wd,
+        muon_beta2=args.muon_beta2,
+        muon_momentum=args.muon_momentum,
+        cautious_wd=args.cautious_wd,
+        backend=args.optim_backend,
+    )
 
     start_epoch = 0
     global_step = 0
@@ -474,9 +548,29 @@ def main() -> None:
     train_ds.rng = np.random.default_rng(train_seed)
     log.info("Training dataset RNG seed=%d (val seed=123)", train_seed)
 
-    train_model = torch.compile(model) if args.compile else model
+    if args.local_window:
+        train_wrapped: torch.nn.Module = LocalDomainRegionalFlash(
+            model, window_radius=args.window_radius, backend=args.local_backend, compile_flex=args.compile
+        )
+        eval_model: torch.nn.Module = LocalDomainRegionalFlash(
+            ema_model, window_radius=args.window_radius, backend=args.local_backend, compile_flex=False
+        ).eval()
+        # LocalDomainRegionalFlash already compiles flex_attention internally; skip wrapping outer
+        # module when local_window=True to avoid nested dynamo recompilation overhead.
+        train_model = train_wrapped
+    else:
+        if args.compile:
+            torch._dynamo.config.optimize_ddp = False
+        train_model = torch.compile(model) if args.compile else model
+        eval_model = ema_model
+
     cerra_ch_weights = build_cerra_channel_weights(
-        args.data_dir, device, tendency_norm=norm_profile.tendency_norm, t2m_weight=args.t2m_loss_weight,
+        args.data_dir,
+        device,
+        tendency_norm=norm_profile.tendency_norm,
+        t2m_weight=args.t2m_loss_weight,
+        weight_mode=args.cerra_weight_mode,
+        upper_wind_weight=args.upper_wind_weight,
     )
     cerra_delta_scale = (
         torch.from_numpy(load_cerra_delta_scale(args.data_dir)).to(device)
@@ -491,13 +585,19 @@ def main() -> None:
         if args.sat_loss_weight < 0
         else float(args.sat_loss_weight)
     )
-    log.info("Loss weights: cerra=1.00 (t2m_w=%.2f), sat=%.2f, radar=0.25, metar=1.00", args.t2m_loss_weight, sat_loss_weight)
+    log.info(
+        "Loss weights: cerra=1.00 (mode=%s, upper_wind_w=%.2f, t2m_w=%.2f), sat=%.2f, radar=0.25, metar=1.00 | "
+        "LR schedule=%s (decay_frac=%.2f, min_lr=%.2e)",
+        args.cerra_weight_mode, args.upper_wind_weight, args.t2m_loss_weight, sat_loss_weight,
+        args.lr_schedule, args.lr_decay_frac, args.min_lr,
+    )
     t2m_std = float(train_ds.cerra_std[config.DYN_CHANNELS.index("t2m"), 0, 0])
 
     grad_accum = max(1, int(args.grad_accum))
     n_batches = len(train_loader)
     opt_steps_per_epoch = math.ceil(n_batches / grad_accum)
     total_steps = args.epochs * opt_steps_per_epoch
+    min_lr_ratio = float(args.min_lr) / max(float(args.lr), 1e-12)
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
     fv_enabled = (args.fv_lambda_start > 0.0) or (args.fv_lambda_end > 0.0)
@@ -516,12 +616,16 @@ def main() -> None:
         opt.zero_grad(set_to_none=True)
 
         for step_i, batch in enumerate(train_loader, 1):
-            # Cosine LR schedule with linear warmup (stepped per optimizer update)
-            if global_step < args.warmup_steps:
-                lr = args.lr * (global_step + 1) / max(args.warmup_steps, 1)
-            else:
-                prog = (global_step - args.warmup_steps) / max(total_steps - args.warmup_steps, 1)
-                lr = args.min_lr + 0.5 * (args.lr - args.min_lr) * (1.0 + math.cos(math.pi * min(prog, 1.0)))
+            # WSD (1-sqrt cooldown) or cosine LR schedule, scaling AdamW & NorMuon proportionally
+            mult = lr_multiplier(
+                step=global_step,
+                total_steps=total_steps,
+                warmup_steps=args.warmup_steps,
+                schedule=args.lr_schedule,
+                decay_frac=args.lr_decay_frac,
+                min_lr_ratio=min_lr_ratio,
+            )
+            lr = float(args.lr) * mult
 
             fv_lam = compute_fv_lambda(
                 global_step,
@@ -554,14 +658,15 @@ def main() -> None:
                     logit_std=args.logit_std,
                     uniform_t_mix=args.uniform_t_mix,
                     pure_noise_t_prob=args.pure_noise_t_prob,
+                    past_tendency_drop_prob=args.past_tendency_drop_prob,
+                    ctx_noise_std=args.ctx_noise_std,
                 )
 
             window_size = grad_accum if (step_i <= (n_batches // grad_accum) * grad_accum) else (n_batches % grad_accum)
             (loss / window_size).backward()
 
             if step_i % grad_accum == 0 or step_i == n_batches:
-                for pg in opt.param_groups:
-                    pg["lr"] = lr
+                set_lr_multiplier(opt, mult)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 opt.step()
                 opt.zero_grad(set_to_none=True)
@@ -581,7 +686,7 @@ def main() -> None:
                 )
 
         val_metrics = evaluate(
-            ema_model,
+            eval_model,
             val_loader,
             device,
             cerra_ch_weights,
@@ -623,6 +728,10 @@ def main() -> None:
             "best_val": min(best_val, val_metrics["loss"]),
             "args": vars(args),
             "val_metrics": val_metrics,
+            "v7_local": (
+                {"local_window": True, "window_radius": int(args.window_radius)}
+                if args.local_window else None
+            ),
         }
         torch.save(ckpt, args.out_dir / "last.pt")
         if val_metrics["loss"] < best_val:

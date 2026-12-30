@@ -257,10 +257,12 @@ class RegionalFlashMultimodalDataset:
         seed: int = 42,
         shard_reuse: int = 1,
         norm_version: str = DEFAULT_NORM_VERSION,
+        include_past_tendency: bool = False,
     ) -> None:
         root = Path(data_dir)
         self.norm_profile = get_norm_profile(norm_version)
         self.norm_version = self.norm_profile.version
+        self.include_past_tendency = bool(include_past_tendency)
         self.patch_size = patch_size
         self.random_crop = (split == "train") if random_crop is None else random_crop
         self.samples_per_epoch = samples_per_epoch
@@ -315,6 +317,9 @@ class RegionalFlashMultimodalDataset:
         self.cerra_mean = np.asarray(stats["mean"], dtype=np.float32)[:, None, None]
         self.cerra_std = np.asarray(stats["std"], dtype=np.float32)[:, None, None]
         self.cerra_delta_std = np.asarray(stats["delta_std_3h"], dtype=np.float32)
+        self.cerra_delta_scale = np.maximum(
+            self.cerra_delta_std / np.maximum(self.cerra_std[:, 0, 0], 1e-6), 1e-3
+        ).astype(np.float32)[:, None, None]
 
         s_mean = np.asarray(stats["static_mean"], dtype=np.float32)[:, None, None]
         s_std = np.asarray(stats["static_std"], dtype=np.float32)[:, None, None]
@@ -359,10 +364,16 @@ class RegionalFlashMultimodalDataset:
         )
         avail_mask = ts_df["period"].isin(self.cerra_arrays.keys()).to_numpy()
         valid = split_mask & avail_mask
-        self.anchors = np.asarray(
-            [t0 for t0 in range(self.n_times - 1) if valid[t0] and valid[t0 + 1]],
-            dtype=np.int64,
-        )
+        if self.include_past_tendency:
+            self.anchors = np.asarray(
+                [t0 for t0 in range(1, self.n_times - 1) if valid[t0 - 1] and valid[t0] and valid[t0 + 1]],
+                dtype=np.int64,
+            )
+        else:
+            self.anchors = np.asarray(
+                [t0 for t0 in range(self.n_times - 1) if valid[t0] and valid[t0 + 1]],
+                dtype=np.int64,
+            )
 
         # Deterministic tile coordinates for validation
         ys = list(range(0, self.ny - patch_size + 1, tile_stride))
@@ -386,6 +397,44 @@ class RegionalFlashMultimodalDataset:
         c0 = (np.transpose(c0, (2, 0, 1)) - self.cerra_mean) / self.cerra_std
         c1 = (np.transpose(c1, (2, 0, 1)) - self.cerra_mean) / self.cerra_std
         return np.clip(c0, -8.0, 8.0), np.clip(c1, -8.0, 8.0)
+
+    def _read_cerra_triple(self, t0: int, y0: int, x0: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Read `(t0 - 1, t0, t0 + 1)` CERRA frames in one contiguous Zarr slice whenever possible."""
+        y1, x1 = y0 + self.patch_size, x0 + self.patch_size
+        pm, p0, p1 = str(self.periods_by_t[t0 - 1]), str(self.periods_by_t[t0]), str(self.periods_by_t[t0 + 1])
+        lm, l0, l1 = int(self.local_idx_by_t[t0 - 1]), int(self.local_idx_by_t[t0]), int(self.local_idx_by_t[t0 + 1])
+        if pm == p1:
+            seq = np.asarray(self.cerra_arrays[pm][lm : lm + 3, y0:y1, x0:x1, :], dtype=np.float32)
+            cm, c0, c1 = seq[0], seq[1], seq[2]
+        else:
+            cm = np.asarray(self.cerra_arrays[pm][lm, y0:y1, x0:x1, :], dtype=np.float32)
+            c0 = np.asarray(self.cerra_arrays[p0][l0, y0:y1, x0:x1, :], dtype=np.float32)
+            c1 = np.asarray(self.cerra_arrays[p1][l1, y0:y1, x0:x1, :], dtype=np.float32)
+        cm = np.clip((np.transpose(cm, (2, 0, 1)) - self.cerra_mean) / self.cerra_std, -8.0, 8.0)
+        c0 = np.clip((np.transpose(c0, (2, 0, 1)) - self.cerra_mean) / self.cerra_std, -8.0, 8.0)
+        c1 = np.clip((np.transpose(c1, (2, 0, 1)) - self.cerra_mean) / self.cerra_std, -8.0, 8.0)
+        return cm, c0, c1
+
+    def _compute_past_tendency_np(
+        self,
+        c0: np.ndarray,
+        cm: np.ndarray,
+        s0: np.ndarray,
+        sm0: np.ndarray,
+        sm_prev_val: np.ndarray,
+        sm_prev: np.ndarray,
+        r0: np.ndarray,
+        rm0: np.ndarray,
+        rm_prev_val: np.ndarray,
+        rm_prev: np.ndarray,
+    ) -> np.ndarray:
+        """Compute standardized `(69, P, P)` past 3h tendency `(x_t0 - x_{t0-3h}) / delta_std_3h`."""
+        c_tend = np.clip((c0 - cm) / self.cerra_delta_scale, -10.0, 10.0)
+        s_valid = (sm0 > 0.5) & (sm_prev > 0.5)
+        s_tend = np.where(s_valid, np.clip(s0 - sm_prev_val, -10.0, 10.0), 0.0)
+        r_valid = (rm0 > 0.5) & (rm_prev > 0.5)
+        r_tend = np.where(r_valid, np.clip(r0 - rm_prev_val, -10.0, 10.0), 0.0)
+        return np.concatenate([c_tend, s_tend, r_tend], axis=0).astype(np.float32)
 
     def _read_sat_frame(self, t_idx: int, y0: int, x0: int) -> tuple[np.ndarray, np.ndarray]:
         P = self.patch_size
@@ -441,10 +490,31 @@ class RegionalFlashMultimodalDataset:
             t0 = int(self.anchors[idx // n_tiles])
             y0, x0 = self.tile_coords[idx % n_tiles]
 
-        c0, c1 = self._read_cerra_pair(t0, y0, x0)
-        s0, sm0 = self._read_sat_frame(t0, y0, x0)
-        s1, sm1 = self._read_sat_frame(t0 + 1, y0, x0)
-        r0, rm0, r1, rm1 = self._read_radar_pair(t0, y0, x0)
+        if self.include_past_tendency:
+            cm, c0, c1 = self._read_cerra_triple(t0, y0, x0)
+            sm_val, sm_prev = self._read_sat_frame(t0 - 1, y0, x0)
+            s0, sm0 = self._read_sat_frame(t0, y0, x0)
+            s1, sm1 = self._read_sat_frame(t0 + 1, y0, x0)
+            if self.radar_arr is None:
+                z = np.zeros((1, P, P), dtype=np.float32)
+                rm_val, rm_prev, r0, rm0, r1, rm1 = z, z, z, z, z, z
+            else:
+                rseq = np.asarray(self.radar_arr[t0 - 1 : t0 + 2, y0 : y0 + P, x0 : x0 + P, :], dtype=np.float32)
+                rm_prev = (rseq[0, ..., 1:2] > 0.5).transpose(2, 0, 1).astype(np.float32)
+                rm0 = (rseq[1, ..., 1:2] > 0.5).transpose(2, 0, 1).astype(np.float32)
+                rm1 = (rseq[2, ..., 1:2] > 0.5).transpose(2, 0, 1).astype(np.float32)
+                rm_val = self.norm_profile.normalize_radar(rseq[0, ..., 0:1].transpose(2, 0, 1), rm_prev)
+                r0 = self.norm_profile.normalize_radar(rseq[1, ..., 0:1].transpose(2, 0, 1), rm0)
+                r1 = self.norm_profile.normalize_radar(rseq[2, ..., 0:1].transpose(2, 0, 1), rm1)
+            past_tendency: np.ndarray | None = self._compute_past_tendency_np(
+                c0, cm, s0, sm0, sm_val, sm_prev, r0, rm0, rm_val, rm_prev
+            )
+        else:
+            c0, c1 = self._read_cerra_pair(t0, y0, x0)
+            s0, sm0 = self._read_sat_frame(t0, y0, x0)
+            s1, sm1 = self._read_sat_frame(t0 + 1, y0, x0)
+            r0, rm0, r1, rm1 = self._read_radar_pair(t0, y0, x0)
+            past_tendency = None
 
         if self.metar_idx is not None:
             m0, mm0 = self.metar_idx.rasterize_patch(t0, y0, x0, P)
@@ -502,6 +572,8 @@ class RegionalFlashMultimodalDataset:
         }
         if self.landcover is not None:
             sample["landcover"] = self.landcover[:, y0 : y0 + P, x0 : x0 + P]
+        if past_tendency is not None:
+            sample["past_tendency"] = past_tendency
         return sample
 
 
@@ -533,7 +605,9 @@ class RegionalFlashSequenceDataset(RegionalFlashMultimodalDataset):
         random_crop: bool | None = None,
         samples_per_epoch: int | None = None,
         seed: int = 42,
+        shard_reuse: int = 1,
         norm_version: str = DEFAULT_NORM_VERSION,
+        include_past_tendency: bool = False,
     ) -> None:
         super().__init__(
             data_dir=data_dir,
@@ -543,7 +617,9 @@ class RegionalFlashSequenceDataset(RegionalFlashMultimodalDataset):
             random_crop=random_crop,
             samples_per_epoch=samples_per_epoch,
             seed=seed,
+            shard_reuse=shard_reuse,
             norm_version=norm_version,
+            include_past_tendency=include_past_tendency,
         )
         self.max_steps = int(max_steps)
         # Filter anchors so all frames t0 .. t0 + max_steps are valid & in-split
@@ -613,9 +689,22 @@ class RegionalFlashSequenceDataset(RegionalFlashMultimodalDataset):
             t0 = int(self.anchors[idx // n_tiles])
             y0, x0 = self.tile_coords[idx % n_tiles]
 
-        c_seq = self._read_cerra_seq(t0, L, y0, x0)            # (L, 57, P, P)
-        s_seq, sm_seq = self._read_sat_seq(t0, L, y0, x0)      # (L, 11, P, P), (L, 1, P, P)
-        r_seq, rm_seq = self._read_radar_seq(t0, L, y0, x0)    # (L, 1, P, P), (L, 1, P, P)
+        if self.include_past_tendency:
+            c_all = self._read_cerra_seq(t0 - 1, L + 1, y0, x0)
+            s_all, sm_all = self._read_sat_seq(t0 - 1, L + 1, y0, x0)
+            r_all, rm_all = self._read_radar_seq(t0 - 1, L + 1, y0, x0)
+            c_seq = c_all[1:]
+            s_seq, sm_seq = s_all[1:], sm_all[1:]
+            r_seq, rm_seq = r_all[1:], rm_all[1:]
+            past_tendency0: np.ndarray | None = self._compute_past_tendency_np(
+                c_all[1], c_all[0], s_all[1], sm_all[1], s_all[0], sm_all[0],
+                r_all[1], rm_all[1], r_all[0], rm_all[0],
+            )
+        else:
+            c_seq = self._read_cerra_seq(t0, L, y0, x0)            # (L, 57, P, P)
+            s_seq, sm_seq = self._read_sat_seq(t0, L, y0, x0)      # (L, 11, P, P), (L, 1, P, P)
+            r_seq, rm_seq = self._read_radar_seq(t0, L, y0, x0)    # (L, 1, P, P), (L, 1, P, P)
+            past_tendency0 = None
         grid_seq = np.concatenate([c_seq, s_seq, r_seq], axis=1)  # (L, 69, P, P)
 
         if self.metar_idx is not None:
@@ -686,4 +775,6 @@ class RegionalFlashSequenceDataset(RegionalFlashMultimodalDataset):
         }
         if self.landcover is not None:
             sample["landcover"] = self.landcover[:, y0 : y0 + P, x0 : x0 + P]
+        if past_tendency0 is not None:
+            sample["past_tendency"] = past_tendency0
         return sample

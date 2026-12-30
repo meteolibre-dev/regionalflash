@@ -90,6 +90,40 @@ def _expand_metar_delta_scale(
     return s.view(C_METAR, 1, 1) if unbatched else s.view(1, C_METAR, 1, 1)
 
 
+def compute_past_tendency(
+    cur_grid: torch.Tensor,
+    prev_grid: torch.Tensor,
+    cur_sat_mask: torch.Tensor,
+    prev_sat_mask: torch.Tensor,
+    cur_rad_mask: torch.Tensor,
+    prev_rad_mask: torch.Tensor,
+    cerra_delta_scale: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute standardized 3h past tendency `(x_t - x_{t-3h}) / delta_std_3h` (batched or unbatched).
+
+    - CERRA `[0:57]`: divided by `cerra_delta_scale` (unit variance) and clamped to `[-10, 10]`.
+    - SatWeave `[57:68]` & OPERA Radar `[68:69]`: masked difference where both `t` and `t-3h` are valid.
+    Fully differentiable for DRFM (`diff_flow`) autoregressive rollouts.
+    """
+    unbatched = cur_grid.ndim == 3
+    c_diff = cur_grid[..., :C_CERRA, :, :] - prev_grid[..., :C_CERRA, :, :]
+    if cerra_delta_scale is not None:
+        s = cerra_delta_scale.to(device=cur_grid.device, dtype=cur_grid.dtype).clamp(min=1e-3)
+        s = s.view(C_CERRA, 1, 1) if unbatched else s.view(1, C_CERRA, 1, 1)
+        c_diff = c_diff / s
+    c_tend = c_diff.clamp(-10.0, 10.0)
+
+    s_valid = (cur_sat_mask > 0.5) & (prev_sat_mask > 0.5)
+    s_raw = (cur_grid[..., C_CERRA : C_CERRA + C_SAT, :, :] - prev_grid[..., C_CERRA : C_CERRA + C_SAT, :, :]).clamp(-10.0, 10.0)
+    s_tend = torch.where(s_valid, s_raw, torch.zeros_like(s_raw))
+
+    r_valid = (cur_rad_mask > 0.5) & (prev_rad_mask > 0.5)
+    r_raw = (cur_grid[..., C_CERRA + C_SAT :, :, :] - prev_grid[..., C_CERRA + C_SAT :, :, :]).clamp(-10.0, 10.0)
+    r_tend = torch.where(r_valid, r_raw, torch.zeros_like(r_raw))
+
+    return torch.cat([c_tend, s_tend, r_tend], dim=-3)
+
+
 def _sample_flow_time(
     B: int,
     device: torch.device,
@@ -213,6 +247,8 @@ def trainer_step(
     logit_std: float = 1.0,
     uniform_t_mix: float = 0.10,
     pure_noise_t_prob: float = 0.0,
+    past_tendency_drop_prob: float = 0.0,
+    ctx_noise_std: float = 0.0,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """One JiT x-prediction Rectified Flow training step on a 2-frame batch.
 
@@ -243,9 +279,24 @@ def trainer_step(
     static = batch["static"].to(device, non_blocking=True)
     landcover = batch["landcover"].to(device, non_blocking=True) if "landcover" in batch else None
     solar_2d = batch["solar_2d"].to(device, non_blocking=True) if "solar_2d" in batch else None
+    past_tendency = batch["past_tendency"].to(device, non_blocking=True) if "past_tendency" in batch else None
     g_cond = batch["global_cond"].to(device, non_blocking=True)
 
     B, _, H, W = grid_ctx.shape
+
+    # Optional cold-start dropout on past_tendency so single-snapshot inference stays well-conditioned
+    if past_tendency is not None and past_tendency_drop_prob > 0.0 and model.training:
+        drop_pt = torch.rand(B, 1, 1, 1, device=device) < float(past_tendency_drop_prob)
+        past_tendency = torch.where(drop_pt, torch.zeros_like(past_tendency), past_tendency)
+
+    # Optional tendency-scaled CERRA context perturbation (miniwx mixpert Tikhonov regularizer on df/dx)
+    grid_ctx_in = grid_ctx
+    if ctx_noise_std > 0.0 and model.training:
+        g_scale_ctx = _expand_grid_delta_scale(cerra_delta_scale, device, grid_ctx.dtype, unbatched=False)
+        cerra_noise = torch.randn_like(grid_ctx[:, :C_CERRA]) * float(ctx_noise_std)
+        if g_scale_ctx is not None:
+            cerra_noise = cerra_noise * g_scale_ctx[:, :C_CERRA]
+        grid_ctx_in = torch.cat([grid_ctx[:, :C_CERRA] + cerra_noise, grid_ctx[:, C_CERRA:]], dim=1)
 
     # METAR context station dropout BEFORE building x0 targets so dropped stations
     # cleanly supervise absolute target values (matching unseen-location spatial fill at inference)
@@ -300,7 +351,7 @@ def trainer_step(
     xt_metar = (1.0 - t_4d) * x0_metar + t_4d * eps_metar
 
     # Assemble 2-frame 5D input (B, C_in, 2, H, W)
-    frame0 = torch.cat([grid_ctx, metar_ctx_in, sat_m_ctx, rad_m_ctx, met_any_ctx.float(), static], dim=1)
+    frame0 = torch.cat([grid_ctx_in, metar_ctx_in, sat_m_ctx, rad_m_ctx, met_any_ctx.float(), static], dim=1)
     frame1 = torch.cat([xt_grid, xt_metar, sat_m_tgt, rad_m_tgt, met_any_ctx.float(), static], dim=1)
     x_in = torch.stack([frame0, frame1], dim=2)
     global_cond = torch.cat([g_cond, t.unsqueeze(1)], dim=1)  # t LAST for sinusoidal time emb
@@ -314,6 +365,7 @@ def trainer_step(
         static=static,
         landcover=landcover,
         solar_2d=solar_2d,
+        past_tendency=past_tendency,
     )
 
     # JiT x-prediction loss weighting: upweight data-end (t -> 0).
@@ -433,6 +485,7 @@ def sample_next_step(
     seed: int | None = None,
     landcover: torch.Tensor | None = None,
     solar_2d: torch.Tensor | None = None,
+    past_tendency: torch.Tensor | None = None,
     solver: str = "euler",
     t_power: float = 1.0,
     cerra_delta_scale: torch.Tensor | None = None,
@@ -476,6 +529,7 @@ def sample_next_step(
             static,
             landcover=landcover,
             solar_2d=solar_2d,
+            past_tendency=past_tendency,
         )
         x0_g = x0_g.float().clone()
         x0_m = x0_m.float()
@@ -617,6 +671,7 @@ def sample_tiled_europe(
     seed: int = 42,
     landcover_full: torch.Tensor | None = None,
     solar_2d_full: torch.Tensor | None = None,
+    past_tendency_full: torch.Tensor | None = None,
     cerra_t0_unix_s: float | None = None,
     sat_mask_tgt_full: torch.Tensor | None = None,
     radar_mask_tgt_full: torch.Tensor | None = None,
@@ -687,6 +742,7 @@ def sample_tiled_europe(
     rm_tgt_pad = _pad_spatial(rm_tgt_full, pad_y, pad_x, mode="replicate")
     static_pad = _pad_spatial(static_full, pad_y, pad_x, mode="replicate")
     landcover_pad = _pad_spatial(landcover_full, pad_y, pad_x, mode="replicate") if landcover_full is not None else None
+    past_tendency_pad = _pad_spatial(past_tendency_full, pad_y, pad_x, mode="replicate") if past_tendency_full is not None else None
     metar_ctx_pad = _pad_spatial(metar_ctx_full, pad_y, pad_x, mode="constant")
     met_any_pad = _pad_spatial(met_any_full, pad_y, pad_x, mode="constant")
 
@@ -759,7 +815,7 @@ def sample_tiled_europe(
 
         for bi in range(0, len(tiles), tile_batch_size):
             batch_tiles = tiles[bi : bi + tile_batch_size]
-            f0_list, f1_list, cm_list, nm_list, cmm_list, st_list, gc_list, lc_list, sol_list = [], [], [], [], [], [], [], [], []
+            f0_list, f1_list, cm_list, nm_list, cmm_list, st_list, gc_list, lc_list, sol_list, pt_list = [], [], [], [], [], [], [], [], [], []
             for y0, x0 in batch_tiles:
                 y1, x1 = y0 + patch_size, x0 + patch_size
                 g0 = grid_ctx_pad[:, y0:y1, x0:x1]
@@ -783,6 +839,8 @@ def sample_tiled_europe(
                     lc_list.append(landcover_pad[:, y0:y1, x0:x1])
                 if solar_2d_pad is not None:
                     sol_list.append(solar_2d_pad[:, y0:y1, x0:x1])
+                if past_tendency_pad is not None:
+                    pt_list.append(past_tendency_pad[:, y0:y1, x0:x1])
                 gc_list.append(torch.cat([_get_tile_gc_base(y0, x0), t_1d], dim=0))
 
             x_in = torch.stack([torch.stack(f0_list, dim=0), torch.stack(f1_list, dim=0)], dim=2)
@@ -795,6 +853,7 @@ def sample_tiled_europe(
                 torch.stack(st_list, dim=0),
                 landcover=(torch.stack(lc_list, dim=0) if lc_list else None),
                 solar_2d=(torch.stack(sol_list, dim=0) if sol_list else None),
+                past_tendency=(torch.stack(pt_list, dim=0) if pt_list else None),
             )
             x0_g_f = x0_g.float()
             x0_m_f = x0_m.float()
