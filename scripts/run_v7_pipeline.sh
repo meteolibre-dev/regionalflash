@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# RegionalFlash v7 Tuned 5-Stage Training Pipeline (RTX PRO 6000 Blackwell, ~30.5h)
+# RegionalFlash v7 Tuned 4-Stage Training Pipeline (RTX PRO 6000 Blackwell, ~28h)
 #
 # Architecture & Optimization (`v7-flex-miniwx`):
 #   - 183.68M RegionalFlashJiT3D (dim=1024, depth=12, heads=16, air_attn_heads=8)
@@ -14,16 +14,15 @@
 #   Stage 1 (128x128 from scratch):       130 ep x 32,768 (B=64)         ~14.1h
 #   Stage 2 (256x256 progressive):         20 ep x 16,384 (B=16)          ~4.3h
 #   Stage 3 (512x512 high-res detached):   20 ep x  4,096 (B=4 x accum2)  ~4.4h
-#   Stage 4 (512x512 joint METAR s=0.15):  10 ep x  4,096 (B=4 x accum2)  ~2.2h
-#   Stage 5 (256x256 Clean-Anchored DRFM): 25 ep x  4,096 (K=3, B=8x4)    ~5.5h
-#   + 48h Heun-11 Single-Pass Pan-European Cévenol Eval after S3, S4 & S5
+#   Stage 4 (256x256 Clean-Anchored DRFM): 25 ep x  4,096 (K=3, B=8x4)    ~5.5h
+#   + 48h Heun-11 Single-Pass Pan-European Cévenol Eval after S3 & S4
 #
 # Usage:
 #   # Full 8-year training (needs ~3.2 TB disk):
 #   HF_DOWNLOAD=1 bash scripts/run_v7_pipeline.sh
 #
 #   # Subset test on smaller disk (e.g. 512 GB disk, 2 periods):
-#   HF_DOWNLOAD=1 HF_PERIODS="2021_H2 2022_H1" S1_EPOCHS=20 S2_EPOCHS=5 S3_EPOCHS=5 S4_EPOCHS=3 S5_EPOCHS=5 \
+#   HF_DOWNLOAD=1 HF_PERIODS="2021_H2 2022_H1" S1_EPOCHS=20 S2_EPOCHS=5 S3_EPOCHS=5 S4_EPOCHS=5 \
 #     bash scripts/run_v7_pipeline.sh
 # ==============================================================================
 set -euo pipefail
@@ -36,18 +35,16 @@ LOG_DIR="${RUN_ROOT}/logs"
 HF_DOWNLOAD="${HF_DOWNLOAD:-0}"
 HF_PERIODS="${HF_PERIODS:-2014_H1 2014_H2 2015_H1 2015_H2 2016_H1 2016_H2 2017_H1 2017_H2 2018_H1 2018_H2 2019_H1 2019_H2 2020_H1 2020_H2 2021_H1 2021_H2 2022_H1}"
 
-# Tuned stage epoch counts (~30.5h total on 1x RTX PRO 6000 Blackwell)
+# Tuned stage epoch counts (~28h total on 1x RTX PRO 6000 Blackwell Workstation)
 S1_EPOCHS="${S1_EPOCHS:-130}"
 S2_EPOCHS="${S2_EPOCHS:-20}"
 S3_EPOCHS="${S3_EPOCHS:-20}"
-S4_EPOCHS="${S4_EPOCHS:-10}"
-S5_EPOCHS="${S5_EPOCHS:-25}"
+S4_EPOCHS="${S4_EPOCHS:-25}"
 
 S1_SAMPLES="${S1_SAMPLES:-32768}"
 S2_SAMPLES="${S2_SAMPLES:-16384}"
 S3_SAMPLES="${S3_SAMPLES:-4096}"
 S4_SAMPLES="${S4_SAMPLES:-4096}"
-S5_SAMPLES="${S5_SAMPLES:-4096}"
 
 WINDOW_RADIUS="${WINDOW_RADIUS:-8}"
 NUM_WORKERS="${NUM_WORKERS:-8}"
@@ -55,8 +52,7 @@ NUM_WORKERS="${NUM_WORKERS:-8}"
 S1_DIR="${RUN_ROOT}/stage1_128"
 S2_DIR="${RUN_ROOT}/stage2_256"
 S3_DIR="${RUN_ROOT}/stage3_512"
-S4_DIR="${RUN_ROOT}/stage4_512_joint_s015"
-S5_DIR="${RUN_ROOT}/stage5_256_drfm_k3"
+S4_DIR="${RUN_ROOT}/stage4_256_drfm_k3"
 EVAL_DIR="${RUN_ROOT}/eval_cevenol"
 
 mkdir -p "${RUN_ROOT}" "${LOG_DIR}" "${EVAL_DIR}"
@@ -109,11 +105,11 @@ COMMON_ARCH=(
     --compile
 )
 
-log "=== RegionalFlash v7 Tuned 5-Stage Pipeline (flex_attention r=${WINDOW_RADIUS} + NorMuon/WSD + PastTendency + DRFM) ==="
+log "=== RegionalFlash v7 Tuned 4-Stage Pipeline (flex_attention r=${WINDOW_RADIUS} + NorMuon/WSD + PastTendency + DRFM) ==="
 log "  Python:   ${PYTHON}"
 log "  Data:     ${DATA_DIR}"
 log "  Run root: ${RUN_ROOT}"
-log "  Schedule: S1=${S1_EPOCHS}ep(128) -> S2=${S2_EPOCHS}ep(256) -> S3=${S3_EPOCHS}ep(512) -> S4=${S4_EPOCHS}ep(512 joint) -> S5=${S5_EPOCHS}ep(256 DRFM K=3)"
+log "  Schedule: S1=${S1_EPOCHS}ep(128) -> S2=${S2_EPOCHS}ep(256) -> S3=${S3_EPOCHS}ep(512) -> S4=${S4_EPOCHS}ep(256 DRFM K=3)"
 
 # ------------------------------------------------------------------------------
 # Step 0: Optional Hugging Face Dataset Download
@@ -235,62 +231,19 @@ if [[ ! -f "${EVAL_DIR}/.eval_s3_done" ]]; then
 fi
 
 # ------------------------------------------------------------------------------
-# Stage 4: 512x512 soft-joint METAR fine-tune (10 ep, metar_trunk_grad_scale=0.15)
+# Stage 4: 256x256 Clean-Anchored DRFM AR Fine-Tuning (25 ep, K=3 -> +9h)
 # ------------------------------------------------------------------------------
 if [[ ! -f "${S4_DIR}/.done" ]]; then
-    log "=== Stage 4: 512x512 soft-joint METAR s=0.15 (${S4_EPOCHS} ep, AdamW + WSD) ==="
-    INIT_OR_RESUME=(--init-from "${S3_DIR}/last.pt")
+    log "=== Stage 4: 256x256 Clean-Anchored DRFM AR (${S4_EPOCHS} ep, K=3, clean_anchor=0.5, fv=0.25->0.12) ==="
+    RESUME_ARG=()
     if [[ -f "${S4_DIR}/last.pt" ]]; then
         log "  Resuming Stage 4 from ${S4_DIR}/last.pt"
-        INIT_OR_RESUME=(--resume "${S4_DIR}/last.pt")
-    fi
-    "${PYTHON}" -m regionalflash.train \
-        "${COMMON_ARCH[@]}" \
-        --out-dir "${S4_DIR}" \
-        --img-size 512 \
-        --metar-trunk-grad-scale 0.15 \
-        --t2m-loss-weight 2.5 \
-        --optimizer adamw \
-        --lr 2.5e-5 --min-lr 3e-6 --weight-decay 1e-2 \
-        --lr-schedule wsd --lr-decay-frac 0.40 --warmup-steps 200 \
-        --fv-lambda-start 0.12 --fv-lambda-end 0.08 --fv-midpoint 0.50 \
-        --epochs "${S4_EPOCHS}" \
-        --batch-size 4 --grad-accum 2 \
-        --train-samples-per-epoch "${S4_SAMPLES}" \
-        --val-samples 512 \
-        --shard-reuse 32 \
-        "${INIT_OR_RESUME[@]}" \
-        2>&1 | tee -a "${LOG_DIR}/stage4_512_joint_s015.log"
-    touch "${S4_DIR}/.done"
-fi
-
-if [[ ! -f "${EVAL_DIR}/.eval_s4_done" ]]; then
-    log "=== Eval Stage 4: 48h Heun-11 Single-Pass Pan-European Cévenol ==="
-    "${PYTHON}" -m regionalflash.eval_cevenol \
-        --ckpt "${S4_DIR}/last.pt" \
-        --data-dir "${DATA_DIR}" \
-        --out-dir "${EVAL_DIR}" \
-        --local-single-pass \
-        --solver heun --ode-steps 11 --lead-steps 16 \
-        --tag v7_s4_512_joint_heun11_48h \
-        2>&1 | tee -a "${LOG_DIR}/eval_stage4.log" || true
-    touch "${EVAL_DIR}/.eval_s4_done"
-fi
-
-# ------------------------------------------------------------------------------
-# Stage 5: 256x256 Clean-Anchored DRFM AR Fine-Tuning (25 ep, K=3 -> +9h)
-# ------------------------------------------------------------------------------
-if [[ ! -f "${S5_DIR}/.done" ]]; then
-    log "=== Stage 5: 256x256 Clean-Anchored DRFM AR (${S5_EPOCHS} ep, K=3, clean_anchor=0.5, fv=0.25->0.12) ==="
-    RESUME_ARG=()
-    if [[ -f "${S5_DIR}/last.pt" ]]; then
-        log "  Resuming Stage 5 from ${S5_DIR}/last.pt"
-        RESUME_ARG=(--resume "${S5_DIR}/last.pt")
+        RESUME_ARG=(--resume "${S4_DIR}/last.pt")
     fi
     "${PYTHON}" -m regionalflash.train_ar \
         --data-dir "${DATA_DIR}" \
-        --init-from "${S4_DIR}/last.pt" \
-        --out-dir "${S5_DIR}" \
+        --init-from "${S3_DIR}/last.pt" \
+        --out-dir "${S4_DIR}" \
         --img-size 256 \
         --ar-mode diff_flow \
         --max-steps 3 \
@@ -306,21 +259,21 @@ if [[ ! -f "${S5_DIR}/.done" ]]; then
         --cerra-weight-mode miniwx --upper-wind-weight 2.0 --t2m-loss-weight 2.5 --sat-loss-weight 1.0 \
         --fv-lambda-start 0.25 --fv-lambda-end 0.12 --fv-cerra-scale 0.0 --fv-radar-scale 0.0 \
         --time-sampler uniform --pure-noise-t-prob 0.08 \
-        --epochs "${S5_EPOCHS}" \
+        --epochs "${S4_EPOCHS}" \
         --batch-size 8 --grad-accum 4 \
-        --train-samples-per-epoch "${S5_SAMPLES}" \
+        --train-samples-per-epoch "${S4_SAMPLES}" \
         --val-samples 512 \
         --shard-reuse 16 \
         --num-workers "${NUM_WORKERS}" \
         --compile \
         "${RESUME_ARG[@]}" \
-        2>&1 | tee -a "${LOG_DIR}/stage5_256_drfm_k3.log"
-    touch "${S5_DIR}/.done"
+        2>&1 | tee -a "${LOG_DIR}/stage4_256_drfm_k3.log"
+    touch "${S4_DIR}/.done"
 fi
 
-if [[ ! -f "${EVAL_DIR}/.eval_s5_done" ]]; then
-    log "=== Eval Stage 5 (best & last): 48h Heun-11 Single-Pass Pan-European Cévenol ==="
-    for tag_ckpt in "best:${S5_DIR}/best.pt" "last:${S5_DIR}/last.pt"; do
+if [[ ! -f "${EVAL_DIR}/.eval_s4_done" ]]; then
+    log "=== Eval Stage 4 (best & last): 48h Heun-11 Single-Pass Pan-European Cévenol ==="
+    for tag_ckpt in "best:${S4_DIR}/best.pt" "last:${S4_DIR}/last.pt"; do
         name="${tag_ckpt%%:*}"
         ckpt="${tag_ckpt#*:}"
         if [[ -f "${ckpt}" ]]; then
@@ -330,11 +283,11 @@ if [[ ! -f "${EVAL_DIR}/.eval_s5_done" ]]; then
                 --out-dir "${EVAL_DIR}" \
                 --local-single-pass \
                 --solver heun --ode-steps 11 --lead-steps 16 \
-                --tag "v7_s5_drfm_${name}_heun11_48h" \
-                2>&1 | tee -a "${LOG_DIR}/eval_stage5_${name}.log" || true
+                --tag "v7_s4_drfm_${name}_heun11_48h" \
+                2>&1 | tee -a "${LOG_DIR}/eval_stage4_${name}.log" || true
         fi
     done
-    touch "${EVAL_DIR}/.eval_s5_done"
+    touch "${EVAL_DIR}/.eval_s4_done"
 fi
 
 log "=== ALL REGIONALFLASH V7 STAGES + 48H SINGLE-PASS EVALS COMPLETE! ==="
