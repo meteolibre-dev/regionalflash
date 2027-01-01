@@ -14,7 +14,7 @@
 #   Stage 1 (128x128 from scratch):       130 ep x 32,768 (B=64)         ~14.1h
 #   Stage 2 (256x256 progressive):         20 ep x 16,384 (B=16)          ~4.3h
 #   Stage 3 (512x512 high-res detached):   20 ep x  4,096 (B=4 x accum2)  ~4.4h
-#   Stage 4 (256x256 Clean-Anchored DRFM): 25 ep x  4,096 (K=3, B=8x4)    ~5.5h
+#   Stage 4 (512x512 Clean-Anchored DRFM): 20 ep x  2,048 (K=3, B=2x8)    ~6.5h
 #   + 48h Heun-11 Single-Pass Pan-European Cévenol Eval after S3 & S4
 #
 # Usage:
@@ -35,16 +35,16 @@ LOG_DIR="${RUN_ROOT}/logs"
 HF_DOWNLOAD="${HF_DOWNLOAD:-0}"
 HF_PERIODS="${HF_PERIODS:-2014_H1 2014_H2 2015_H1 2015_H2 2016_H1 2016_H2 2017_H1 2017_H2 2018_H1 2018_H2 2019_H1 2019_H2 2020_H1 2020_H2 2021_H1 2021_H2 2022_H1}"
 
-# Tuned stage epoch counts (~28h total on 1x RTX PRO 6000 Blackwell Workstation)
+# Tuned stage epoch counts (~29h total on 1x RTX PRO 6000 Blackwell Workstation)
 S1_EPOCHS="${S1_EPOCHS:-130}"
 S2_EPOCHS="${S2_EPOCHS:-20}"
 S3_EPOCHS="${S3_EPOCHS:-20}"
-S4_EPOCHS="${S4_EPOCHS:-25}"
+S4_EPOCHS="${S4_EPOCHS:-20}"
 
 S1_SAMPLES="${S1_SAMPLES:-32768}"
 S2_SAMPLES="${S2_SAMPLES:-16384}"
 S3_SAMPLES="${S3_SAMPLES:-4096}"
-S4_SAMPLES="${S4_SAMPLES:-4096}"
+S4_SAMPLES="${S4_SAMPLES:-2048}"
 
 WINDOW_RADIUS="${WINDOW_RADIUS:-8}"
 NUM_WORKERS="${NUM_WORKERS:-8}"
@@ -52,7 +52,7 @@ NUM_WORKERS="${NUM_WORKERS:-8}"
 S1_DIR="${RUN_ROOT}/stage1_128"
 S2_DIR="${RUN_ROOT}/stage2_256"
 S3_DIR="${RUN_ROOT}/stage3_512"
-S4_DIR="${RUN_ROOT}/stage4_256_drfm_k3"
+S4_DIR="${RUN_ROOT}/stage4_512_drfm_k3"
 EVAL_DIR="${RUN_ROOT}/eval_cevenol"
 
 mkdir -p "${RUN_ROOT}" "${LOG_DIR}" "${EVAL_DIR}"
@@ -109,7 +109,7 @@ log "=== RegionalFlash v7 Tuned 4-Stage Pipeline (flex_attention r=${WINDOW_RADI
 log "  Python:   ${PYTHON}"
 log "  Data:     ${DATA_DIR}"
 log "  Run root: ${RUN_ROOT}"
-log "  Schedule: S1=${S1_EPOCHS}ep(128) -> S2=${S2_EPOCHS}ep(256) -> S3=${S3_EPOCHS}ep(512) -> S4=${S4_EPOCHS}ep(256 DRFM K=3)"
+log "  Schedule: S1=${S1_EPOCHS}ep(128) -> S2=${S2_EPOCHS}ep(256) -> S3=${S3_EPOCHS}ep(512) -> S4=${S4_EPOCHS}ep(512 DRFM K=3)"
 
 # ------------------------------------------------------------------------------
 # Step 0: Optional Hugging Face Dataset Download
@@ -231,10 +231,10 @@ if [[ ! -f "${EVAL_DIR}/.eval_s3_done" ]]; then
 fi
 
 # ------------------------------------------------------------------------------
-# Stage 4: 256x256 Clean-Anchored DRFM AR Fine-Tuning (25 ep, K=3 -> +9h)
+# Stage 4: 512x512 Clean-Anchored DRFM AR Fine-Tuning (20 ep, K=3 -> +9h)
 # ------------------------------------------------------------------------------
 if [[ ! -f "${S4_DIR}/.done" ]]; then
-    log "=== Stage 4: 256x256 Clean-Anchored DRFM AR (${S4_EPOCHS} ep, K=3, clean_anchor=0.5, fv=0.25->0.12) ==="
+    log "=== Stage 4: 512x512 Clean-Anchored DRFM AR (${S4_EPOCHS} ep, K=3, B=2x8, clean_anchor=0.5, fv=0.25->0.12) ==="
     RESUME_ARG=()
     if [[ -f "${S4_DIR}/last.pt" ]]; then
         log "  Resuming Stage 4 from ${S4_DIR}/last.pt"
@@ -244,7 +244,7 @@ if [[ ! -f "${S4_DIR}/.done" ]]; then
         --data-dir "${DATA_DIR}" \
         --init-from "${S3_DIR}/last.pt" \
         --out-dir "${S4_DIR}" \
-        --img-size 256 \
+        --img-size 512 \
         --ar-mode diff_flow \
         --max-steps 3 \
         --fixed-k \
@@ -260,14 +260,14 @@ if [[ ! -f "${S4_DIR}/.done" ]]; then
         --fv-lambda-start 0.25 --fv-lambda-end 0.12 --fv-cerra-scale 0.0 --fv-radar-scale 0.0 \
         --time-sampler uniform --pure-noise-t-prob 0.08 \
         --epochs "${S4_EPOCHS}" \
-        --batch-size 8 --grad-accum 4 \
+        --batch-size 2 --grad-accum 8 \
         --train-samples-per-epoch "${S4_SAMPLES}" \
-        --val-samples 512 \
-        --shard-reuse 16 \
+        --val-samples 256 \
+        --shard-reuse 32 \
         --num-workers "${NUM_WORKERS}" \
         --compile \
         "${RESUME_ARG[@]}" \
-        2>&1 | tee -a "${LOG_DIR}/stage4_256_drfm_k3.log"
+        2>&1 | tee -a "${LOG_DIR}/stage4_512_drfm_k3.log"
     touch "${S4_DIR}/.done"
 fi
 
@@ -283,7 +283,7 @@ if [[ ! -f "${EVAL_DIR}/.eval_s4_done" ]]; then
                 --out-dir "${EVAL_DIR}" \
                 --local-single-pass \
                 --solver heun --ode-steps 11 --lead-steps 16 \
-                --tag "v7_s4_drfm_${name}_heun11_48h" \
+                --tag "v7_s4_512_drfm_${name}_heun11_48h" \
                 2>&1 | tee -a "${LOG_DIR}/eval_stage4_${name}.log" || true
         fi
     done

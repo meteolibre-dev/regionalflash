@@ -1124,7 +1124,7 @@ def main() -> None:
             model, window_radius=window_radius, backend=args.local_backend, compile_flex=args.compile
         )
         eval_model: torch.nn.Module = LocalDomainRegionalFlash(
-            ema_model, window_radius=window_radius, backend=args.local_backend, compile_flex=False
+            ema_model, window_radius=window_radius, backend=args.local_backend, compile_flex=args.compile
         ).eval()
     else:
         train_model = torch.compile(model) if args.compile else model
