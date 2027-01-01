@@ -354,7 +354,7 @@ def trainer_step(
     frame0 = torch.cat([grid_ctx_in, metar_ctx_in, sat_m_ctx, rad_m_ctx, met_any_ctx.float(), static], dim=1)
     frame1 = torch.cat([xt_grid, xt_metar, sat_m_tgt, rad_m_tgt, met_any_ctx.float(), static], dim=1)
     x_in = torch.stack([frame0, frame1], dim=2)
-    global_cond = torch.cat([g_cond, t.unsqueeze(1)], dim=1)  # t LAST for sinusoidal time emb
+    global_cond = append_flow_time(g_cond, t)  # t LAST for sinusoidal time emb
 
     pred_grid, pred_metar = model(
         x_in=x_in,
@@ -459,6 +459,17 @@ def trainer_step(
     return total_loss, metrics
 
 
+def append_flow_time(g_cond: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+    """Append scalar flow time `t` (`(B,)` or `(B, 1)`) to `(B, 14)` or `(B, n_blocks, 14)`."""
+    t_b = t.reshape(g_cond.shape[0]).to(device=g_cond.device, dtype=g_cond.dtype)
+    if g_cond.ndim == 2:
+        return torch.cat([g_cond, t_b.unsqueeze(1)], dim=-1)
+    if g_cond.ndim == 3:
+        t_blk = t_b[:, None, None].expand(g_cond.shape[0], g_cond.shape[1], 1)
+        return torch.cat([g_cond, t_blk], dim=-1)
+    raise ValueError(f"Expected 2D or 3D global_cond base, got shape {tuple(g_cond.shape)}")
+
+
 def _make_time_schedule(n_steps: int, t_power: float, device: torch.device) -> torch.Tensor:
     """Monotonic flow-time grid from 1.0 -> 0.0. `t_power > 1` concentrates steps near t=0."""
     ts = torch.linspace(1.0, 0.0, n_steps + 1, device=device, dtype=torch.float32) ** float(t_power)
@@ -514,7 +525,7 @@ def sample_next_step(
 
     def _eval_x0(xt_g: torch.Tensor, xt_m: torch.Tensor, t_val: torch.Tensor, release_metar: bool) -> tuple[torch.Tensor, torch.Tensor]:
         t_vec = torch.full((B, 1), float(t_val.item()), device=device, dtype=global_cond_base.dtype)
-        global_cond = torch.cat([global_cond_base, t_vec], dim=1)
+        global_cond = append_flow_time(global_cond_base, t_vec)
         frame1 = torch.cat(
             [xt_g.to(grid_ctx.dtype), xt_m.to(metar_ctx.dtype), sat_mask_tgt, radar_mask_tgt, met_any_ctx, static],
             dim=1,

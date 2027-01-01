@@ -519,6 +519,154 @@ def test_v7_clean_anchored_drfm_and_checkpoint_grad_equivalence() -> None:
     assert pt_chk[:, C_CERRA:].abs().max().item() == 0.0
 
 
+def test_block_global_cond_and_zero_leak_drfm() -> None:
+    """Verify per-macro-block (B, n_blocks, 14) AdaLN + zero future-target leakage at diff_t_min=1.0."""
+    import numpy as np
+    from regionalflash.dataset import RegionalFlashMultimodalDataset
+    from regionalflash.local_domain import _compute_block_global_cond_base
+
+    # 1. Exact bit-for-bit parity between dataset._build_global_cond and local_domain._compute_block_global_cond_base
+    H, W = 128, 128  # 2x2 = 4 macro-blocks of 64x64 px
+    dummy_ds = object.__new__(RegionalFlashMultimodalDataset)
+    dummy_ds.patch_size = H
+    dummy_ds.block_global_cond = True
+    dummy_ds.block_px = 64
+    dummy_ds.time_feats = np.array([[0.5, -0.5, 0.25, 0.75]], dtype=np.float32)
+    dummy_ds.ctx_unix_s = np.array([1647108000.0], dtype=np.float64)
+    dummy_ds.tgt_unix_s = np.array([1647118800.0], dtype=np.float64)
+    dummy_ds.noon_unix_s = np.array([1647086400.0], dtype=np.float64)
+    lat_grid = np.linspace(38.0, 56.0, H, dtype=np.float32)[:, None] * np.ones((1, W), dtype=np.float32)
+    lon_grid = np.ones((H, 1), dtype=np.float32) * np.linspace(-8.0, 18.0, W, dtype=np.float32)[None, :]
+    dummy_ds.lat = lat_grid
+    dummy_ds.lon = lon_grid
+
+    gc_ds = dummy_ds._build_global_cond(0, 0, 0)  # (4, 14)
+    layout = MacroBlockLayout.for_grid(T=2, Hp=H // 8, Wp=W // 8)
+    gc_inf = _compute_block_global_cond_base(
+        lat_grid, lon_grid, layout, patch_xy=8,
+        time_feats=torch.from_numpy(dummy_ds.time_feats[0]),
+        ctx_unix_s=float(dummy_ds.ctx_unix_s[0]),
+        tgt_unix_s=float(dummy_ds.tgt_unix_s[0]),
+        noon_unix_s=float(dummy_ds.noon_unix_s[0]),
+        device=torch.device("cpu"),
+    ).squeeze(0).numpy()
+    assert gc_ds.shape == (4, 14)
+    assert np.allclose(gc_ds, gc_inf, atol=1e-6), f"Max diff={np.abs(gc_ds - gc_inf).max()}"
+
+    # 2. End-to-end trainer_step + sample_next_step + diff_flow_step (diff_t_min=1.0) with B=2, (B, 4, 14)
+    B, K = 2, 3
+    L = K + 1
+    m = _make_tiny_v7_model(img_size=(H, W), depth=2, metar_trunk_grad_scale=0.0)
+    w = LocalDomainRegionalFlash(m, window_radius=4, backend="sdpa_mask", compile_flex=False)
+    torch.manual_seed(77)
+    batch = {
+        "grid_seq": torch.randn(B, L, C_GRID, H, W),
+        "metar_seq": torch.randn(B, L, C_METAR, H, W),
+        "sat_mask_seq": torch.ones(B, L, 1, H, W),
+        "radar_mask_seq": torch.ones(B, L, 1, H, W),
+        "metar_mask_seq": (torch.rand(B, L, C_METAR, H, W) > 0.95),
+        "static": torch.randn(B, 6, H, W),
+        "landcover": torch.randn(B, 7, H, W),
+        "solar_2d_seq": torch.randn(B, K, 3, H, W),
+        "past_tendency": torch.randn(B, C_GRID, H, W),
+        "global_cond_seq": torch.randn(B, K, 4, 14),
+    }
+    cerra_ds = torch.full((C_CERRA,), 0.25)
+    metar_ds = torch.tensor([0.3, 0.25, 0.15, 1.0, 1.0, 1.0])
+
+    # Verify trainer_step & sample_next_step with (B, n_blocks, 14)
+    step_b = {
+        "grid_ctx": batch["grid_seq"][:, 0],
+        "grid_tgt": batch["grid_seq"][:, 1],
+        "metar_ctx": batch["metar_seq"][:, 0],
+        "metar_tgt": batch["metar_seq"][:, 1],
+        "sat_mask_ctx": batch["sat_mask_seq"][:, 0],
+        "sat_mask_tgt": batch["sat_mask_seq"][:, 1],
+        "radar_mask_ctx": batch["radar_mask_seq"][:, 0],
+        "radar_mask_tgt": batch["radar_mask_seq"][:, 1],
+        "metar_mask_ctx": batch["metar_mask_seq"][:, 0],
+        "metar_mask_tgt": batch["metar_mask_seq"][:, 1],
+        "static": batch["static"],
+        "landcover": batch["landcover"],
+        "solar_2d": batch["solar_2d_seq"][:, 0],
+        "past_tendency": batch["past_tendency"],
+        "global_cond": batch["global_cond_seq"][:, 0],
+    }
+    w.train()
+    loss_1, _ = trainer_step(w, step_b, torch.device("cpu"), cerra_delta_scale=cerra_ds, metar_delta_scale=metar_ds)
+    assert torch.isfinite(loss_1)
+    loss_1.backward()
+    m.zero_grad(set_to_none=True)
+
+    w.eval()
+    pg, pm = sample_next_step(
+        w,
+        grid_ctx=step_b["grid_ctx"],
+        metar_ctx=step_b["metar_ctx"],
+        sat_mask_ctx=step_b["sat_mask_ctx"],
+        sat_mask_tgt=step_b["sat_mask_tgt"],
+        radar_mask_ctx=step_b["radar_mask_ctx"],
+        radar_mask_tgt=step_b["radar_mask_tgt"],
+        metar_mask_ctx=step_b["metar_mask_ctx"],
+        static=step_b["static"],
+        global_cond_base=step_b["global_cond"],
+        n_steps=2,
+        solver="heun",
+        landcover=step_b["landcover"],
+        solar_2d=step_b["solar_2d"],
+        past_tendency=step_b["past_tendency"],
+        cerra_delta_scale=cerra_ds,
+        metar_delta_scale=metar_ds,
+        seed=0,
+    )
+    assert pg.shape == (B, C_GRID, H, W) and torch.isfinite(pg).all()
+    assert pm.shape == (B, C_METAR, H, W) and torch.isfinite(pm).all()
+
+    # 3. Verify diff_flow_step(diff_t_min=1.0) has ZERO future-target leakage on intermediate steps
+    captured_inputs: list[torch.Tensor] = []
+
+    class _SpyWrapper(torch.nn.Module):
+        def __init__(self, inner):
+            super().__init__()
+            self.inner = inner
+
+        def forward(self, x_in, *args, **kwargs):
+            captured_inputs.append(x_in.detach().clone())
+            return self.inner(x_in, *args, **kwargs)
+
+    spy = _SpyWrapper(w)
+    w.train()
+    torch.manual_seed(2027)
+    loss_a, _ = diff_flow_step(
+        model=spy, batch=batch, device=torch.device("cpu"),
+        k_steps=K, diff_t_min=1.0, clean_anchor_weight=0.40,
+        cerra_delta_scale=cerra_ds, metar_delta_scale=metar_ds,
+        use_checkpoint=False,
+    )
+    assert torch.isfinite(loss_a)
+    loss_a.backward()
+    m.zero_grad(set_to_none=True)
+    in_s0_a = captured_inputs[0]
+    in_s1_a = captured_inputs[1]
+
+    captured_inputs.clear()
+    batch_pert = dict(batch)
+    grid_pert = batch["grid_seq"].clone()
+    grid_pert[:, 1] += 5.0  # Perturb future t+3h target!
+    batch_pert["grid_seq"] = grid_pert
+    torch.manual_seed(2027)
+    diff_flow_step(
+        model=spy, batch=batch_pert, device=torch.device("cpu"),
+        k_steps=K, diff_t_min=1.0, clean_anchor_weight=0.40,
+        cerra_delta_scale=cerra_ds, metar_delta_scale=metar_ds,
+        use_checkpoint=False,
+    )
+    in_s0_b = captured_inputs[0]
+    in_s1_b = captured_inputs[1]
+    assert torch.equal(in_s0_a, in_s0_b), "Step 0 input leaked future target at diff_t_min=1.0!"
+    assert torch.equal(in_s1_a, in_s1_b), "Step 1 input leaked future target at diff_t_min=1.0!"
+
+
 if __name__ == "__main__":
     tests = [
         test_macro_block_layout_and_europe_block_mask,
@@ -530,6 +678,7 @@ if __name__ == "__main__":
         test_normuon_orthogonal_init_and_wsd_schedule,
         test_miniwx_cerra_loss_weights,
         test_v7_clean_anchored_drfm_and_checkpoint_grad_equivalence,
+        test_block_global_cond_and_zero_leak_drfm,
     ]
     for fn in tests:
         t0 = time.perf_counter()

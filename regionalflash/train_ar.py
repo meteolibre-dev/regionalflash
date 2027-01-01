@@ -57,6 +57,7 @@ from .flow import (
     _expand_metar_delta_scale,
     _focal_log_freq_loss,
     _sample_flow_time,
+    append_flow_time,
     compute_past_tendency,
     project_ar_feedback,
     sample_next_step,
@@ -284,7 +285,7 @@ def _strata_det_step(
         f0 = torch.cat([g_in, m_in, sm_c, rm_c, met_any0, static], dim=1)
         f1 = torch.cat([zeros_g, zeros_m, sm_t, rm_t, met_any0, static], dim=1)
         x_in = torch.stack([f0, f1], dim=2)
-        gc = torch.cat([gc_base, t_one], dim=1)
+        gc = append_flow_time(gc_base, t_one)
         x0_g, x0_m = model(
             x_in, gc, m_in, zeros_m, met_any0, static,
             landcover=landcover, solar_2d=sol_s, past_tendency=pt_s,
@@ -593,7 +594,7 @@ def diff_flow_step(
         f0 = torch.cat([g_in, m_in, sm_c, rm_c, ma_in, static], dim=1)
         f1 = torch.cat([xt_g, xt_m, sm_t, rm_t, ma_in, static], dim=1)
         x_in = torch.stack([f0, f1], dim=2)
-        gc = torch.cat([gc_base, t_vec], dim=1)
+        gc = append_flow_time(gc_base, t_vec)
         return model(
             x_in=x_in,
             global_cond=gc,
@@ -848,7 +849,7 @@ def evaluate_ar(
                     f0 = torch.cat([cur_g, cur_m, sat_m_seq[:, s], rad_m_seq[:, s], met_any0, static], dim=1)
                     f1 = torch.cat([zeros_g, zeros_m, sat_m_seq[:, s + 1], rad_m_seq[:, s + 1], met_any0, static], dim=1)
                     x_in = torch.stack([f0, f1], dim=2)
-                    gc = torch.cat([g_cond_seq[:, s], t_one], dim=1)
+                    gc = append_flow_time(g_cond_seq[:, s], t_one)
                     x0_g, x0_m = model(
                         x_in, gc, cur_m, zeros_m, met_any0, static,
                         landcover=landcover, solar_2d=sol_s, past_tendency=cur_pt,
@@ -951,6 +952,8 @@ def main() -> None:
     p.add_argument("--local-window", action=argparse.BooleanOptionalAction, default=None)
     p.add_argument("--window-radius", type=int, default=-1)
     p.add_argument("--local-backend", choices=["auto", "flex", "sdpa_mask"], default="auto")
+    p.add_argument("--block-global-cond", action=argparse.BooleanOptionalAction, default=False,
+                   help="Use per-macro-block (B, n_blocks, 14) solar+lat/lon AdaLN matching full-Europe inference")
 
     # Optimization & loss schedule (v7 defaults)
     p.add_argument("--epochs", type=int, default=20)
@@ -1016,6 +1019,7 @@ def main() -> None:
     window_radius = args.window_radius if args.window_radius > 0 else int(v7_meta.get("window_radius", c_args.get("window_radius", 8)))
     cerra_weight_mode = args.cerra_weight_mode or str(c_args.get("cerra_weight_mode", "uniform"))
 
+    block_px = 8 * int(c_args.get("patch_xy", 8))
     train_ds = RegionalFlashSequenceDataset(
         args.data_dir,
         split="train",
@@ -1026,6 +1030,8 @@ def main() -> None:
         shard_reuse=args.shard_reuse,
         norm_version=norm_version,
         include_past_tendency=(c_past_tendency > 0),
+        block_global_cond=bool(args.block_global_cond and use_local),
+        block_px=block_px,
     )
     val_ds = RegionalFlashSequenceDataset(
         args.data_dir,
@@ -1037,10 +1043,13 @@ def main() -> None:
         seed=123,
         norm_version=norm_version,
         include_past_tendency=(c_past_tendency > 0),
+        block_global_cond=bool(args.block_global_cond and use_local),
+        block_px=block_px,
     )
     log.info(
-        "Loaded AR Sequence dataset (img=%d, max_steps=%d, norm=%s, past_tend=%d): %d train, %d val anchors",
-        img_size, args.max_steps, norm_profile.version, c_past_tendency, len(train_ds.anchors), len(val_ds.anchors),
+        "Loaded AR Sequence dataset (img=%d, max_steps=%d, norm=%s, past_tend=%d, block_gc=%s): %d train, %d val anchors",
+        img_size, args.max_steps, norm_profile.version, c_past_tendency,
+        bool(args.block_global_cond and use_local), len(train_ds.anchors), len(val_ds.anchors),
     )
 
     train_loader = DataLoader(

@@ -85,6 +85,7 @@ COMMON_ARCH=(
     --norm-version v4
     --local-window
     --window-radius "${WINDOW_RADIUS}"
+    --block-global-cond
     --xsa
     --q-gain
     --fused-swiglu
@@ -234,7 +235,7 @@ fi
 # Stage 4: 512x512 Clean-Anchored DRFM AR Fine-Tuning (20 ep, K=3 -> +9h)
 # ------------------------------------------------------------------------------
 if [[ ! -f "${S4_DIR}/.done" ]]; then
-    log "=== Stage 4: 512x512 Clean-Anchored DRFM AR (${S4_EPOCHS} ep, K=3, B=2x8, clean_anchor=0.5, fv=0.25->0.12) ==="
+    log "=== Stage 4: 512x512 Clean-Anchored DRFM AR (${S4_EPOCHS} ep, K=3, B=2x8, diff_t_min=1.0, clean_anchor=0.40, block_gc=True, fv=0.25->0.12) ==="
     RESUME_ARG=()
     if [[ -f "${S4_DIR}/last.pt" ]]; then
         log "  Resuming Stage 4 from ${S4_DIR}/last.pt"
@@ -248,10 +249,11 @@ if [[ ! -f "${S4_DIR}/.done" ]]; then
         --ar-mode diff_flow \
         --max-steps 3 \
         --fixed-k \
-        --diff-t-min 0.5 \
-        --clean-anchor-weight 0.5 \
+        --diff-t-min 1.0 \
+        --clean-anchor-weight 0.40 \
         --local-window \
         --window-radius "${WINDOW_RADIUS}" \
+        --block-global-cond \
         --optimizer adamw \
         --lr 1e-5 --min-lr 1e-6 --weight-decay 1e-2 \
         --lr-schedule wsd --lr-decay-frac 0.40 --warmup-steps 200 \

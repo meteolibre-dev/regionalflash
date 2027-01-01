@@ -258,11 +258,15 @@ class RegionalFlashMultimodalDataset:
         shard_reuse: int = 1,
         norm_version: str = DEFAULT_NORM_VERSION,
         include_past_tendency: bool = False,
+        block_global_cond: bool = False,
+        block_px: int = 64,
     ) -> None:
         root = Path(data_dir)
         self.norm_profile = get_norm_profile(norm_version)
         self.norm_version = self.norm_profile.version
         self.include_past_tendency = bool(include_past_tendency)
+        self.block_global_cond = bool(block_global_cond)
+        self.block_px = int(block_px)
         self.patch_size = patch_size
         self.random_crop = (split == "train") if random_crop is None else random_crop
         self.samples_per_epoch = samples_per_epoch
@@ -415,6 +419,47 @@ class RegionalFlashMultimodalDataset:
         c1 = np.clip((np.transpose(c1, (2, 0, 1)) - self.cerra_mean) / self.cerra_std, -8.0, 8.0)
         return cm, c0, c1
 
+    def _build_global_cond(self, t: int, y0: int, x0: int) -> np.ndarray:
+        """Build `(14,)` crop-center or `(n_blocks, 14)` per-macro-block global conditioning.
+
+        When `self.block_global_cond=True`, matches `local_domain._compute_block_global_cond_base`
+        bit-for-bit using `(block_px x block_px)` macro-block centers (default 64 px = 8x8 patches)
+        so training AdaLN solar/lat/lon conditioning matches full-Europe single-pass inference.
+        """
+        P = self.patch_size
+        tf = self.time_feats[t]
+        ctx_s = float(self.ctx_unix_s[t])
+        tgt_s = float(self.tgt_unix_s[t])
+        noon_s = float(self.noon_unix_s[t])
+        if not self.block_global_cond:
+            cy, cx = y0 + P // 2, x0 + P // 2
+            c_lat = float(self.lat[cy, cx])
+            c_lon = float(self.lon[cy, cx])
+            lat_norm = np.float32((c_lat - 48.0) / 15.0)
+            lon_norm = np.float32((c_lon - 10.0) / 25.0)
+            solar_8d = solar_step_features(ctx_s, tgt_s, noon_s, c_lon, c_lat)
+            return np.concatenate([tf, np.array([lat_norm, lon_norm], dtype=np.float32), solar_8d])
+
+        bpx = self.block_px
+        n_by = (P + bpx - 1) // bpx
+        n_bx = (P + bpx - 1) // bpx
+        out = np.empty((n_by * n_bx, 14), dtype=np.float32)
+        bi = 0
+        y_max = y0 + P - 1
+        x_max = x0 + P - 1
+        for by in range(n_by):
+            cy = min(y_max, y0 + by * bpx + bpx // 2)
+            for bx in range(n_bx):
+                cx = min(x_max, x0 + bx * bpx + bpx // 2)
+                c_lat = float(self.lat[cy, cx])
+                c_lon = float(self.lon[cy, cx])
+                out[bi, :4] = tf
+                out[bi, 4] = np.float32((c_lat - 48.0) / 15.0)
+                out[bi, 5] = np.float32((c_lon - 10.0) / 25.0)
+                out[bi, 6:14] = solar_step_features(ctx_s, tgt_s, noon_s, c_lon, c_lat)
+                bi += 1
+        return out
+
     def _compute_past_tendency_np(
         self,
         c0: np.ndarray,
@@ -528,21 +573,7 @@ class RegionalFlashMultimodalDataset:
         grid_tgt = np.concatenate([c1, s1, r1], axis=0)  # (69, P, P)
         static_patch = self.static[:, y0 : y0 + P, x0 : x0 + P]
 
-        cy, cx = y0 + P // 2, x0 + P // 2
-        c_lat = float(self.lat[cy, cx])
-        c_lon = float(self.lon[cy, cx])
-        lat_norm = np.float32((c_lat - 48.0) / 15.0)
-        lon_norm = np.float32((c_lon - 10.0) / 25.0)
-        solar_8d = solar_step_features(
-            self.ctx_unix_s[t0],
-            self.tgt_unix_s[t0],
-            self.noon_unix_s[t0],
-            c_lon,
-            c_lat,
-        )
-        global_cond = np.concatenate(
-            [self.time_feats[t0], np.array([lat_norm, lon_norm], dtype=np.float32), solar_8d]
-        )  # (14,) float32
+        global_cond = self._build_global_cond(t0, y0, x0)  # (14,) or (n_blocks, 14) float32
 
         solar_2d = solar_step_insolation_2d(
             float(self.cerra_unix_s[t0]),
@@ -608,6 +639,8 @@ class RegionalFlashSequenceDataset(RegionalFlashMultimodalDataset):
         shard_reuse: int = 1,
         norm_version: str = DEFAULT_NORM_VERSION,
         include_past_tendency: bool = False,
+        block_global_cond: bool = False,
+        block_px: int = 64,
     ) -> None:
         super().__init__(
             data_dir=data_dir,
@@ -620,6 +653,8 @@ class RegionalFlashSequenceDataset(RegionalFlashMultimodalDataset):
             shard_reuse=shard_reuse,
             norm_version=norm_version,
             include_past_tendency=include_past_tendency,
+            block_global_cond=block_global_cond,
+            block_px=block_px,
         )
         self.max_steps = int(max_steps)
         # Filter anchors so all frames t0 .. t0 + max_steps are valid & in-split
@@ -720,30 +755,12 @@ class RegionalFlashSequenceDataset(RegionalFlashMultimodalDataset):
             metar_mask_seq = np.zeros((L, 6, P, P), dtype=bool)
 
         static_patch = self.static[:, y0 : y0 + P, x0 : x0 + P]
-        cy, cx = y0 + P // 2, x0 + P // 2
-        c_lat = float(self.lat[cy, cx])
-        c_lon = float(self.lon[cy, cx])
-        lat_norm = np.float32((c_lat - 48.0) / 15.0)
-        lon_norm = np.float32((c_lon - 10.0) / 25.0)
 
         # Global conditioning for each transition step k = 0 .. max_steps - 1 (t0+k -> t0+k+1)
         g_cond_seq = np.stack(
-            [
-                np.concatenate([
-                    self.time_feats[t0 + k],
-                    np.array([lat_norm, lon_norm], dtype=np.float32),
-                    solar_step_features(
-                        self.ctx_unix_s[t0 + k],
-                        self.tgt_unix_s[t0 + k],
-                        self.noon_unix_s[t0 + k],
-                        c_lon,
-                        c_lat,
-                    ),
-                ])
-                for k in range(self.max_steps)
-            ],
+            [self._build_global_cond(t0 + k, y0, x0) for k in range(self.max_steps)],
             axis=0,
-        )  # (max_steps, 14)
+        )  # (max_steps, 14) or (max_steps, n_blocks, 14)
 
         sl_p = self.sin_lat[y0 : y0 + P, x0 : x0 + P]
         cl_p = self.cos_lat[y0 : y0 + P, x0 : x0 + P]

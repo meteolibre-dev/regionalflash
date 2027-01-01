@@ -409,6 +409,8 @@ def main() -> None:
     p.add_argument("--mp-context", type=str, default="", help="DataLoader multiprocessing_context (e.g. 'spawn')")
     p.add_argument("--shard-reuse", type=int, default=1, help="Reuse a 16-step Zarr temporal shard N times per worker for faster 256x256 I/O")
     p.add_argument("--seed", type=int, default=42, help="Base RNG seed for training crops (auto-offset by img_size and start_epoch)")
+    p.add_argument("--block-global-cond", action=argparse.BooleanOptionalAction, default=False,
+                   help="Use per-macro-block (B, n_blocks, 14) solar+lat/lon AdaLN matching full-Europe inference")
     p.add_argument("--compile", action="store_true", help="Use torch.compile on model")
     p.add_argument("--resume", type=Path, default=None)
     p.add_argument("--init-from", type=Path, default=None, help="Warm-start model+EMA weights (strict=False) with fresh optimizer")
@@ -422,6 +424,8 @@ def main() -> None:
     torch.backends.cudnn.allow_tf32 = True
 
     norm_profile = get_norm_profile(args.norm_version)
+    use_block_gc = bool(args.block_global_cond and args.local_window)
+    block_px = 8 * int(args.patch_xy)
     train_ds = RegionalFlashMultimodalDataset(
         args.data_dir,
         split="train",
@@ -431,6 +435,8 @@ def main() -> None:
         shard_reuse=args.shard_reuse,
         norm_version=args.norm_version,
         include_past_tendency=args.past_tendency,
+        block_global_cond=use_block_gc,
+        block_px=block_px,
     )
     val_ds = RegionalFlashMultimodalDataset(
         args.data_dir,
@@ -441,10 +447,12 @@ def main() -> None:
         seed=123,
         norm_version=args.norm_version,
         include_past_tendency=args.past_tendency,
+        block_global_cond=use_block_gc,
+        block_px=block_px,
     )
     log.info(
-        "Loaded RegionalFlash dataset (norm=%s, tendency_norm=%s): %d train anchors, %d val anchors",
-        norm_profile.version, norm_profile.tendency_norm, len(train_ds.anchors), len(val_ds.anchors),
+        "Loaded RegionalFlash dataset (norm=%s, tendency_norm=%s, block_gc=%s): %d train anchors, %d val anchors",
+        norm_profile.version, norm_profile.tendency_norm, use_block_gc, len(train_ds.anchors), len(val_ds.anchors),
     )
 
     mp_ctx = args.mp_context if (args.mp_context and args.num_workers > 0) else None
@@ -553,7 +561,7 @@ def main() -> None:
             model, window_radius=args.window_radius, backend=args.local_backend, compile_flex=args.compile
         )
         eval_model: torch.nn.Module = LocalDomainRegionalFlash(
-            ema_model, window_radius=args.window_radius, backend=args.local_backend, compile_flex=False
+            ema_model, window_radius=args.window_radius, backend=args.local_backend, compile_flex=args.compile
         ).eval()
         # LocalDomainRegionalFlash already compiles flex_attention internally; skip wrapping outer
         # module when local_window=True to avoid nested dynamo recompilation overhead.
