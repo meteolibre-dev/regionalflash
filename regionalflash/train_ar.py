@@ -147,6 +147,19 @@ def _huber_frame_loss(
     return total, metrics
 
 
+def build_metar_channel_weights(
+    device: torch.device,
+    t2m_weight: float = 1.0,
+) -> torch.Tensor | None:
+    """Mean-normalized per-channel METAR weights (`ch 0 = tmpc`), or `None` when uniform."""
+    w0 = float(t2m_weight)
+    if abs(w0 - 1.0) < 1e-6:
+        return None
+    w = torch.ones(C_METAR, device=device, dtype=torch.float32)
+    w[0] = max(w0, 1e-3)
+    return w / w.mean()
+
+
 def _rf_xpred_loss(
     pred_grid: torch.Tensor,
     pred_metar: torch.Tensor,
@@ -159,6 +172,7 @@ def _rf_xpred_loss(
     cerra_ch_weights: torch.Tensor | None,
     has_tendency_norm: bool,
     metar_loss_weight: float = 1.0,
+    metar_ch_weights: torch.Tensor | None = None,
     sat_loss_weight: float | None = None,
     radar_loss_weight: float = 0.25,
     metar_count_denom: float = 15.0,
@@ -207,15 +221,22 @@ def _rf_xpred_loss(
     )
 
     met_err = w_t * (pred_metar - x0_metar) ** 2
+    mcw = (
+        metar_ch_weights.to(device=met_err.device, dtype=met_err.dtype)
+        if metar_ch_weights is not None else None
+    )
     if metar_count_denom > 0:
         area_scale = float(H * W) / float(config.PATCH_SIZE * config.PATCH_SIZE)
         n_i = met_m[:, :1].sum(dim=(1, 2, 3))
         count_factor = n_i / (float(metar_count_denom) * area_scale)
         cnt_ic = met_m.sum(dim=(2, 3)).clamp(min=1.0)
         patch_mean_ic = (met_err * met_m).sum(dim=(2, 3)) / cnt_ic
+        if mcw is not None:
+            patch_mean_ic = patch_mean_ic * mcw[None, :]
         loss_metar = (patch_mean_ic * count_factor[:, None]).mean()
     else:
-        loss_metar = (met_err * met_m).sum() / met_m.sum().clamp(min=1.0)
+        w_m = met_m * mcw.view(1, C_METAR, 1, 1) if mcw is not None else met_m
+        loss_metar = (met_err * w_m).sum() / w_m.sum().clamp(min=1.0)
 
     eff_sat_w = (1.2 if has_tendency_norm else 0.35) if sat_loss_weight is None else float(sat_loss_weight)
     cerra_loss = ((1.0 - lam_c) * loss_cerra + lam_c * f_cerra) if lam_c > 0.0 else loss_cerra
@@ -361,6 +382,8 @@ def flow_rollout_step(
     clean_step_weight: float = 1.0,
     cerra_ch_weights: torch.Tensor | None = None,
     metar_drop_frac: float = 0.15,
+    metar_loss_weight: float = 1.0,
+    metar_ch_weights: torch.Tensor | None = None,
     sat_loss_weight: float | None = None,
     noise_rho: float = 0.0,
     step_seed: int = 42,
@@ -436,6 +459,8 @@ def flow_rollout_step(
                     cerra_ch_weights=cerra_ch_weights,
                     use_residual=True,
                     metar_drop_frac=(metar_drop_frac if s == 0 else 0.0),
+                    metar_loss_weight=metar_loss_weight,
+                    metar_ch_weights=metar_ch_weights,
                     sat_loss_weight=sat_loss_weight,
                     noise_rho=noise_rho,
                     cerra_delta_scale=cerra_delta_scale,
@@ -519,6 +544,7 @@ def diff_flow_step(
     sat_loss_weight: float | None = None,
     radar_loss_weight: float = 0.25,
     metar_loss_weight: float = 1.0,
+    metar_ch_weights: torch.Tensor | None = None,
     noise_rho: float = 0.0,
     cerra_delta_scale: torch.Tensor | None = None,
     metar_delta_scale: torch.Tensor | None = None,
@@ -685,6 +711,7 @@ def diff_flow_step(
                 cerra_ch_weights=cerra_ch_weights,
                 has_tendency_norm=(cerra_delta_scale is not None),
                 metar_loss_weight=metar_loss_weight,
+                metar_ch_weights=metar_ch_weights,
                 sat_loss_weight=sat_loss_weight,
                 radar_loss_weight=radar_loss_weight,
                 fv_lambda=fv_lambda,
@@ -753,6 +780,7 @@ def diff_flow_step(
             use_residual=True,
             metar_drop_frac=metar_drop_frac,
             metar_loss_weight=metar_loss_weight,
+            metar_ch_weights=metar_ch_weights,
             sat_loss_weight=sat_loss_weight,
             radar_loss_weight=radar_loss_weight,
             noise_rho=noise_rho,
@@ -973,6 +1001,10 @@ def main() -> None:
     p.add_argument("--weight-decay", type=float, default=1e-2)
     p.add_argument("--ema-decay", type=float, default=0.999)
     p.add_argument("--metar-drop-frac", type=float, default=0.15)
+    p.add_argument("--metar-trunk-grad-scale", type=float, default=-1.0,
+                   help="Soft-joint METAR->trunk grad scale s*tokens+(1-s)*tokens.detach() (<0 = inherit from checkpoint)")
+    p.add_argument("--metar-loss-weight", type=float, default=1.0, help="Total METAR modality loss weight")
+    p.add_argument("--metar-t2m-weight", type=float, default=1.0, help="Relative weight on METAR tmpc (ch 0) inside loss_metar")
     p.add_argument("--ctx-noise-std", type=float, default=0.0, help="Optional tendency-scaled CERRA context perturbation std on step-0 anchor")
     p.add_argument("--cerra-weight-mode", choices=["miniwx", "uniform"], default=None, help="None = inherit from checkpoint")
     p.add_argument("--upper-wind-weight", type=float, default=2.0)
@@ -1074,6 +1106,11 @@ def main() -> None:
         worker_init_fn=(seed_worker if val_workers > 0 else None),
     )
 
+    metar_trunk_grad_scale = (
+        float(c_args.get("metar_trunk_grad_scale", 0.15))
+        if args.metar_trunk_grad_scale < 0.0
+        else float(args.metar_trunk_grad_scale)
+    )
     model = RegionalFlashJiT3D(
         img_size=(img_size, img_size),
         patch_size=(1, c_args.get("patch_xy", 8), c_args.get("patch_xy", 8)),
@@ -1083,7 +1120,7 @@ def main() -> None:
         kv_ctx_noise=0.0,
         metar_head_type=infer_metar_head_type(ema_sd),
         metar_head_layers=c_args.get("metar_head_layers", 2),
-        metar_trunk_grad_scale=float(c_args.get("metar_trunk_grad_scale", 0.15)),
+        metar_trunk_grad_scale=metar_trunk_grad_scale,
         c_landcover=c_landcover,
         c_solar_2d=c_solar_2d,
         c_past_tendency=c_past_tendency,
@@ -1100,9 +1137,10 @@ def main() -> None:
         p_ema.requires_grad_(False)
     log.info(
         "Loaded EMA from %s (local_win=%s(r=%d), xsa=%s, q_gain=%s, fused_swiglu=%s, past_tend=%d, "
-        "ar_mode=%s, clean_anchor=%.2f, fv=%.2f->%.2f, missing=%s, unexpected=%s)",
+        "ar_mode=%s, clean_anchor=%.2f, fv=%.2f->%.2f, metar_s=%.2f, metar_w=%.2f, metar_t2m_w=%.2f, missing=%s, unexpected=%s)",
         args.init_from, use_local, window_radius, use_xsa, use_q_gain, fused_swiglu, c_past_tendency,
-        args.ar_mode, args.clean_anchor_weight, args.fv_lambda_start, args.fv_lambda_end, miss, unexp,
+        args.ar_mode, args.clean_anchor_weight, args.fv_lambda_start, args.fv_lambda_end,
+        metar_trunk_grad_scale, args.metar_loss_weight, args.metar_t2m_weight, miss, unexp,
     )
 
     opt = build_optimizer(
@@ -1147,6 +1185,7 @@ def main() -> None:
         weight_mode=cerra_weight_mode,
         upper_wind_weight=args.upper_wind_weight,
     )
+    metar_ch_weights = build_metar_channel_weights(device, t2m_weight=args.metar_t2m_weight)
     cerra_delta_scale = (
         torch.from_numpy(load_cerra_delta_scale(args.data_dir)).to(device)
         if norm_profile.tendency_norm else None
@@ -1234,6 +1273,8 @@ def main() -> None:
                     clean_step_weight=args.clean_step_weight,
                     cerra_ch_weights=cerra_ch_weights,
                     metar_drop_frac=args.metar_drop_frac,
+                    metar_loss_weight=args.metar_loss_weight,
+                    metar_ch_weights=metar_ch_weights,
                     sat_loss_weight=sat_loss_weight,
                     noise_rho=args.noise_rho,
                     step_seed=global_step * 17 + step_i,
@@ -1263,6 +1304,8 @@ def main() -> None:
                         clean_anchor_weight=args.clean_anchor_weight,
                         cerra_ch_weights=cerra_ch_weights,
                         metar_drop_frac=args.metar_drop_frac,
+                        metar_loss_weight=args.metar_loss_weight,
+                        metar_ch_weights=metar_ch_weights,
                         sat_loss_weight=sat_loss_weight,
                         noise_rho=args.noise_rho,
                         cerra_delta_scale=cerra_delta_scale,
@@ -1363,7 +1406,13 @@ def main() -> None:
         ar_score = val_ar[f"cerra_t2m_{lead_max}h"] + 0.5 * val_ar[f"metar_t2m_{lead_max}h"]
         _log_ar_val(f"AR Ep {epoch + 1:02d} DONE ({time.time() - t0_ep:.1f}s)", val_ar)
 
-        merged_args = {**c_args, **vars(args), "img_size": img_size, "xsa": use_xsa}
+        merged_args = {
+            **c_args,
+            **vars(args),
+            "img_size": img_size,
+            "xsa": use_xsa,
+            "metar_trunk_grad_scale": metar_trunk_grad_scale,
+        }
         state = {
             "epoch": epoch,
             "global_step": global_step,

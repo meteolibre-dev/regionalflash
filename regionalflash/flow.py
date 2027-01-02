@@ -230,6 +230,7 @@ def trainer_step(
     use_residual: bool = True,
     metar_drop_frac: float = 0.15,
     metar_loss_weight: float = 1.0,
+    metar_ch_weights: torch.Tensor | None = None,
     sat_loss_weight: float | None = None,
     radar_loss_weight: float = 0.25,
     metar_count_denom: float = 15.0,
@@ -427,18 +428,25 @@ def trainer_step(
     else:
         f_radar = loss_radar.new_zeros(())
 
-    # 4. METAR sparse airport loss (6 ch, station-count weighted)
+    # 4. METAR sparse airport loss (6 ch, station-count weighted, optional channel weights)
     met_err = w_t * (pred_metar - x0_metar) ** 2
     met_m = met_m_tgt.float()
+    mcw = (
+        metar_ch_weights.to(device=met_err.device, dtype=met_err.dtype)
+        if metar_ch_weights is not None else None
+    )
     if metar_count_denom > 0:
         area_scale = float(H * W) / float(config.PATCH_SIZE * config.PATCH_SIZE)
         n_i = met_m[:, :1].sum(dim=(1, 2, 3))  # (B,) stations per patch
         count_factor = n_i / (float(metar_count_denom) * area_scale)
         cnt_ic = met_m.sum(dim=(2, 3)).clamp(min=1.0)  # (B, 6)
         patch_mean_ic = (met_err * met_m).sum(dim=(2, 3)) / cnt_ic
+        if mcw is not None:
+            patch_mean_ic = patch_mean_ic * mcw[None, :]
         loss_metar = (patch_mean_ic * count_factor[:, None]).mean()
     else:
-        loss_metar = (met_err * met_m).sum() / met_m.sum().clamp(min=1.0)
+        w_m = met_m * mcw.view(1, C_METAR, 1, 1) if mcw is not None else met_m
+        loss_metar = (met_err * w_m).sum() / w_m.sum().clamp(min=1.0)
 
     eff_sat_w = (1.2 if cerra_delta_scale is not None else 0.35) if sat_loss_weight is None else float(sat_loss_weight)
     cerra_loss = ((1.0 - lam_c) * loss_cerra + lam_c * f_cerra) if lam_c > 0.0 else loss_cerra

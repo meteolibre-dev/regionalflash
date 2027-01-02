@@ -667,6 +667,85 @@ def test_block_global_cond_and_zero_leak_drfm() -> None:
     assert torch.equal(in_s1_a, in_s1_b), "Step 1 input leaked future target at diff_t_min=1.0!"
 
 
+def test_v72_soft_joint_ar_metar_flow_rollout() -> None:
+    """Verify v7.2 soft-joint AR METAR (`metar_trunk_grad_scale`, `metar_t2m_weight`, `flow_rollout_step`)."""
+    import copy
+    from regionalflash.train_ar import build_metar_channel_weights, flow_rollout_step
+
+    # 1. Mean-normalized METAR channel weights
+    assert build_metar_channel_weights(torch.device("cpu"), t2m_weight=1.0) is None
+    w_m = build_metar_channel_weights(torch.device("cpu"), t2m_weight=3.0)
+    assert w_m is not None and w_m.shape == (C_METAR,)
+    assert abs(float(w_m.mean().item()) - 1.0) < 1e-5
+    assert abs(float((w_m[0] / w_m[1]).item()) - 3.0) < 1e-5
+
+    # 2. Verify soft-joint s * tokens + (1-s) * tokens.detach() scales METAR->trunk grad linearly
+    H = W = 128
+    m = _make_tiny_v7_model(img_size=(H, W), depth=2, metar_trunk_grad_scale=1.0)
+    w = LocalDomainRegionalFlash(m, window_radius=4, backend="sdpa_mask", compile_flex=False)
+    torch.manual_seed(99)
+    x_in = torch.randn(1, C_GRID + C_METAR + 3 + 6, 2, H, W)
+    gc = torch.randn(1, 4, 15)
+    ctx_m = torch.randn(1, C_METAR, H, W)
+    noisy_m = torch.randn(1, C_METAR, H, W)
+    mask_m = (torch.rand(1, 1, H, W) > 0.9).float()
+    static = torch.randn(1, 6, H, W)
+    lc = torch.randn(1, 7, H, W)
+    sol = torch.randn(1, 3, H, W)
+    pt = torch.randn(1, C_GRID, H, W)
+
+    _, pm1 = w(x_in, gc, ctx_m, noisy_m, mask_m, static, landcover=lc, solar_2d=sol, past_tendency=pt)
+    pm1.pow(2).mean().backward()
+    g_full = m.blocks[0].attn.proj.weight.grad.detach().clone()
+    assert g_full.abs().sum() > 0
+
+    m.zero_grad(set_to_none=True)
+    m.metar_trunk_grad_scale = 0.15
+    _, pm2 = w(x_in, gc, ctx_m, noisy_m, mask_m, static, landcover=lc, solar_2d=sol, past_tendency=pt)
+    pm2.pow(2).mean().backward()
+    g_s015 = m.blocks[0].attn.proj.weight.grad.detach().clone()
+    assert torch.allclose(g_s015, 0.15 * g_full, atol=1e-5, rtol=1e-4)
+
+    # 3. End-to-end flow_rollout_step with block_global_cond + metar_loss_weight + metar_ch_weights
+    m.zero_grad(set_to_none=True)
+    ema = copy.deepcopy(m).eval()
+    w_ema = LocalDomainRegionalFlash(ema, window_radius=4, backend="sdpa_mask", compile_flex=False).eval()
+    B, K = 2, 3
+    L = K + 1
+    batch = {
+        "grid_seq": torch.randn(B, L, C_GRID, H, W),
+        "metar_seq": torch.randn(B, L, C_METAR, H, W),
+        "sat_mask_seq": torch.ones(B, L, 1, H, W),
+        "radar_mask_seq": torch.ones(B, L, 1, H, W),
+        "metar_mask_seq": (torch.rand(B, L, C_METAR, H, W) > 0.92),
+        "static": torch.randn(B, 6, H, W),
+        "landcover": torch.randn(B, 7, H, W),
+        "solar_2d_seq": torch.randn(B, K, 3, H, W),
+        "past_tendency": torch.randn(B, C_GRID, H, W),
+        "global_cond_seq": torch.randn(B, K, 4, 14),
+    }
+    cerra_ds = torch.full((C_CERRA,), 0.25)
+    metar_ds = torch.tensor([0.3, 0.25, 0.15, 1.0, 1.0, 1.0])
+    _, metrics = flow_rollout_step(
+        train_model=w,
+        rollout_model=w_ema,
+        batch=batch,
+        device=torch.device("cpu"),
+        k_steps=K,
+        rollout_ode_steps=2,
+        rollout_solver="heun",
+        metar_loss_weight=2.0,
+        metar_ch_weights=w_m,
+        cerra_delta_scale=cerra_ds,
+        metar_delta_scale=metar_ds,
+        backward_per_step=True,
+        grad_accum=1,
+    )
+    assert math.isfinite(metrics["loss"]) and math.isfinite(metrics["loss_metar"])
+    assert m.head_metar.out_proj.weight.grad is not None and torch.isfinite(m.head_metar.out_proj.weight.grad).all()
+    assert m.blocks[0].attn.proj.weight.grad is not None and torch.isfinite(m.blocks[0].attn.proj.weight.grad).all()
+
+
 if __name__ == "__main__":
     tests = [
         test_macro_block_layout_and_europe_block_mask,
@@ -679,6 +758,7 @@ if __name__ == "__main__":
         test_miniwx_cerra_loss_weights,
         test_v7_clean_anchored_drfm_and_checkpoint_grad_equivalence,
         test_block_global_cond_and_zero_leak_drfm,
+        test_v72_soft_joint_ar_metar_flow_rollout,
     ]
     for fn in tests:
         t0 = time.perf_counter()
